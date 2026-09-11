@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+
+. $(dirname $(readlink -e "${BASH_SOURCE[0]}"))/bcachefs-test-libs.sh
+
+require-kernel-config BCACHEFS_FS=y
+
+config-scratch-devs 4G
+
+# Reboot without unmounting anything: the test is run again from the top after
+# the reboot, and the harness's boot counter - which it keeps in /NR_REBOOTS,
+# since it doesn't export it into the test - is one higher.
+#
+# testrunner has a do_reboot() of its own, but it's in testrunner's process,
+# not this one, and it copies tracing and gcov state first; none of that is
+# what this test is after.
+reboot_without_unmount()
+{
+    # The next boot compares its own count - this boot's plus one, which is
+    # what /NR_REBOOTS already holds - against this, and carries on if equal.
+    echo "$(</NR_REBOOTS)" > /EXPECTED_REBOOT
+    sync
+    echo b > /proc/sysrq-trigger
+    sleep 1000
+}
+
+# Unclean shutdown with tmpdir contents: journal replay has to bring the
+# dirents back before the wipe runs, and the wipe has to see them then.
+test_tmpdir_unclean()
+{
+    set_watchdog 120
+    local dev=${ktest_scratch_dev[0]}
+
+    if [[ $(</NR_REBOOTS) = 1 ]]; then
+        run_quiet "" bcachefs format -f $dev
+        mount $dev /mnt
+
+        mkdir -p /mnt/tmpdir/sub
+        bcachefs set-file-option --tmpdir /mnt/tmpdir
+        echo hi > /mnt/tmpdir/f
+        echo hi > /mnt/tmpdir/sub/f
+        bcachefs subvolume create /mnt/tmpdir/sub/vol
+        echo hi > /mnt/tmpdir/sub/vol/f
+        [[ -e /mnt/tmpdir/sub/vol/f ]]
+
+        reboot_without_unmount
+    fi
+
+    # This is the unclean mount: journal replay first, then the wipe.
+    mount $dev /mnt
+    assert_output_has "recovering from unclean shutdown" dmesg
+
+    [[ -e /mnt/tmpdir ]]
+    [[ ! -e /mnt/tmpdir/f ]]
+    [[ ! -e /mnt/tmpdir/sub ]]
+    [[ ! -e /mnt/tmpdir/sub/vol ]]
+
+    umount /mnt
+
+    bcachefs fsck -ny $dev
+    bcachefs_test_end_checks $dev
+}
+
+main "$@"
