@@ -337,9 +337,12 @@ require-kernel-config SHRINKER_DEBUG
 # MEM_ALLOC_PROFILING (/proc/allocinfo, per-callsite alloc accounting) is part
 # of the profiling set we enable — but on >= 7.0 kernels it's on by default
 # (CONFIG_MEM_ALLOC_PROFILING_ENABLED_BY_DEFAULT) and instruments every
-# allocation; that overhead skews the perf tests. ktest builds from allnoconfig,
-# so just not requiring it leaves it off there — require it on only for < 7.0.
-if ! version-ge "${ktest_kernel_version:-}" 7.0; then
+# allocation; that overhead skews the perf tests. And it was buggy in 7.0-7.2.
+# ktest builds from allnoconfig, so just not requiring it leaves it off there.
+# On from 7.3 again: without it check_bcachefs_leaks() has no /proc/allocinfo
+# to read, and passes whatever leaked.
+if ! version-ge "${ktest_kernel_version:-}" 7.0 ||
+     version-ge "${ktest_kernel_version:-}" 7.3; then
     require-kernel-config MEM_ALLOC_PROFILING
 fi
 
