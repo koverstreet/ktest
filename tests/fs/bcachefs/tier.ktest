@@ -176,14 +176,43 @@ test_writethrough()
 	--background_target=hdd
 }
 
+# tools#1222: a promote_target of durability=0 devices only. A promote's
+# feasibility check looked the target up in the user data devices, which a
+# durability=0 device isn't one of, so nothing was ever promoted - and a read
+# cache that never fills passes every data check, so count what's promoted.
 test_promote()
 {
-    run_basic_fio_test "$@"			\
-	--durability=0 --label=ssd ${ktest_scratch_dev[0]}	\
-	--durability=1 --label=hdd ${ktest_scratch_dev[2]}	\
+    set_watchdog 1200
+    local devs=(${ktest_scratch_dev[0]} ${ktest_scratch_dev[2]})
+
+    bcachefs_antagonist
+
+    run_quiet "" bcachefs format -f --discard --no_initialize --errors=ro	\
+	--durability=0 --label=ssd ${devs[0]}		\
+	--durability=1 --label=hdd ${devs[1]}		\
 	--foreground_target=hdd			\
 	--promote_target=ssd			\
 	--background_target=hdd
+
+    mount -t bcachefs -o fsck "$(join_by : "${devs[@]}")" /mnt
+
+    run_fio_randrw
+
+    dd if=/dev/urandom of=/mnt/uncached bs=1M count=64 oflag=direct status=none
+    dd if=/mnt/uncached of=/dev/null bs=1M iflag=direct status=none
+
+    local promoted
+    bch_counter promoted data_read_promote
+
+    umount /mnt
+
+    if (( promoted == 0 )); then
+	echo "FAILED: nothing promoted to a durability=0 promote_target"
+	exit 1
+    fi
+
+    bcachefs fsck -ny "${devs[@]}"
+    bcachefs_test_end_checks --ratio=10 "${devs[0]}"
 }
 
 # tools#1054: moving a file into a directory with different inherited options
