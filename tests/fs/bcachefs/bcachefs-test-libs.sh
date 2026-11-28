@@ -329,10 +329,11 @@ bcachefs_mem_in_use()
 	     END { exit !found }' "$base" -
 }
 
-# allocinfo's bcachefs lines: bytes, calls, the call site
+# allocinfo's bcachefs lines: bytes, calls, the call site - the C's, by file
+# and line, and the Rust's, by the type allocated: "rust:0 [bcachefs] func:..."
 bcachefs_allocinfo()
 {
-    grep fs/bcachefs/ /proc/allocinfo 2>/dev/null || true
+    grep -F '[bcachefs]' /proc/allocinfo 2>/dev/null || true
 }
 
 # What bcachefs has allocated once its module is loaded, before any test runs
