@@ -144,7 +144,7 @@ distro_compiler_shims() {
 # host-side (keyed by dkms_cache_key) and shared across slots — the cache
 # dir sits beside the per-slot workspaces. Write-once-per-key: concurrent
 # misses for the same key both build and the first to rename in wins.
-init_build_bcachefs_tools() {
+build_bcachefs_tools() {
     local jobs=$(( $(nproc) / 2 ))
     (( jobs < 1 )) && jobs=1
     local tools="$ktest_deps_dir/bcachefs-tools"
@@ -274,6 +274,12 @@ init_build_bcachefs_tools() {
     fi
 }
 
+init_build_bcachefs_tools()
+{
+    build_bcachefs_tools || return
+    bcachefs_mem_baseline
+}
+
 require-kernel-config BCACHEFS_FS
 require-kernel-config-soft BCACHEFS_ASYNC_OBJECT_LISTS
 require-kernel-config UNICODE # casefolding
@@ -307,10 +313,32 @@ bcachefs_mem_in_use()
     # We get spurious leaks from readpage_bio_extend; the pagecache likes to
     # hold onto folios way longer than it should
 
-    grep -v "0        0" /proc/allocinfo|
-	grep fs/bcachefs/|
+    # What's grown past bcachefs_mem_baseline()'s: module lifetime allocations
+    # - the rcu_free workqueue, made by every Workqueue::new()'s call site -
+    # aren't leaks, and nothing but the baseline tells them apart
+    local base=/tmp/bcachefs-allocinfo-baseline
+    [[ -e $base ]] || base=/dev/null
+
+    bcachefs_allocinfo|
 	grep -v "func:bch2_check_for_deadlock"|
-	grep -v "func:readpage_bio_extend"
+	grep -v "func:readpage_bio_extend"|
+	awk -v base="$base" '
+	     function site(l) { sub(/^ *[0-9]+ +[0-9]+ +/, "", l); return l }
+	     FILENAME == base { was[site($0)] = $1; next }
+	     $1 > was[site($0)] + 0 { print; found = 1 }
+	     END { exit !found }' "$base" -
+}
+
+# allocinfo's bcachefs lines: bytes, calls, the call site
+bcachefs_allocinfo()
+{
+    grep fs/bcachefs/ /proc/allocinfo 2>/dev/null || true
+}
+
+# What bcachefs has allocated once its module is loaded, before any test runs
+bcachefs_mem_baseline()
+{
+    bcachefs_allocinfo > /tmp/bcachefs-allocinfo-baseline
 }
 
 check_bcachefs_leaks()
