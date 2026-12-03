@@ -1116,7 +1116,7 @@ run_init_hooks()
 {
     for h in `declare -F|grep -Eo '\<init_.*'`; do
 	echo "hook $h"
-	$h
+	$h || return
     done
 }
 

@@ -251,9 +251,12 @@ unset ktest_tmp
 export ${!ktest_@}
 
 set +e
+# A failed init - the module that didn't build - fails the run: its tests
+# would run against nothing, and pass
 /host/$ktest_test init
+ret=$?
+[[ $ret != 0 ]] && echo "init failed: $ret, no tests run"
 
-ret=0
 iterations=0
 while [[ $ret = 0 ]]; do
     /host/$ktest_test run-tests $ktest_tests
