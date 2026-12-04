@@ -33,6 +33,15 @@ get_latest_flush_seq()
 	awk '{print $3}'
 }
 
+# The oldest flush entry at or past seq $1 - the oldest rewind target a
+# rewind limit of $1 allows: a limit's seq needn't be a flush entry's.
+get_flush_seq_from()
+{
+    bcachefs list_journal -F -D ${ktest_scratch_dev[0]}			|
+	grep "journal entry"						|
+	awk -v from=$1 '$3 >= from && !t { t = $3 } END { if (t) print t }'
+}
+
 # Correctness test: verify journal rewind actually restores the fs to the
 # state at the target seq — pre-rewind data visible, post-rewind data gone.
 test_journal_rewind_basic()
@@ -153,6 +162,59 @@ test_journal_rewind_torture()
     done
 
     bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+}
+
+# A crash in the middle of a discard-heavy workload, then a rewind to the
+# oldest flush entry the rewind limit on disk allows: a bucket is discarded
+# only below the limit that's on disk, so everything the rewound filesystem
+# points to must still be there. A limit overstated in memory - past what the
+# last flush write carried - lets a discard destroy data the rewind still
+# reaches, which the scrub finds as checksum errors.
+#
+# The crash is an emergency read-only mid-workload, with flush writes in
+# flight: test_journal_rewind_torture's comes once its workload is done.
+test_journal_rewind_crash_discards()
+{
+    set_watchdog 1200
+
+    local dev=${ktest_scratch_dev[0]} i fio limit target
+
+    run_quiet "" bcachefs format -f --discard --no_initialize $dev
+
+    for i in $(seq 1 10); do
+	echo "=== Iteration $i/10 ==="
+	mount -t bcachefs $dev /mnt
+
+	# overwrites empty buckets, for discards; fsyncs keep flush writes
+	# going. It fails when the filesystem goes read-only under it.
+	run_fio_base			\
+	    --name=overwrite		\
+	    --rw=randwrite		\
+	    --bsrange=4k-1M		\
+	    --filesize=2G		\
+	    --fsync=4			\
+	    --time_based		\
+	    --runtime=60 &
+	fio=$!
+
+	sleep $((5 + RANDOM % 15))
+	echo 1 > /sys/fs/bcachefs/*/internal/trigger_emergency_read_only
+	wait $fio || true
+	umount /mnt
+
+	limit=$(get_rewind_seq)
+	target=$(get_flush_seq_from ${limit:-0})
+	echo "Rewind limit $limit, rewinding to flush entry $target"
+	[[ -n $limit && -n $target ]] || { echo "FAILED: no rewind target in the journal"; return 1; }
+
+	mount -t bcachefs -o journal_rewind=$target,fix_errors $dev /mnt
+	bcachefs scrub $dev
+	umount /mnt
+
+	bcachefs fsck -ny $dev
+    done
+
+    bcachefs_test_end_checks $dev
 }
 
 main "$@"
