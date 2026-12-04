@@ -98,21 +98,28 @@ test_ec_umount()
 # burns the watchdog and takes the rest of the run with it.
 
 # Locate the sysfs dir, and fail loudly if the files we gate on aren't there.
-# The first version globbed /sys/fs/bcachefs/*/new_stripes - new_stripes is in
-# the internal/ group, so that read a nonexistent path, returned empty, and was
-# indistinguishable from "no stripes in flight". A broken probe fails in the
-# direction that looks like a clean negative, so it has to be checked, not read.
+# The first version globbed /sys/fs/bcachefs/*/new_stripes - a path that never
+# existed, so it read empty, indistinguishable from "no stripes in flight". A
+# broken probe fails in the direction that looks like a clean negative, so it
+# has to be checked, not read.
 ec_sysfs_dir()
 {
     local d
 
     for d in /sys/fs/bcachefs/*/; do
-	if [[ -e $d/reconcile_status && -e $d/internal/new_stripes ]]; then
-	    echo "${d%/}"
+	d="${d%/}"
+	if [[ -e $d/reconcile_status && -e $(ec_new_stripes "$d") ]]; then
+	    echo "$d"
 	    return 0
 	fi
     done
     return 1
+}
+
+# new_stripes is in debugfs, under the filesystem's uuid, as its sysfs dir is
+ec_new_stripes()
+{
+    echo "/sys/kernel/debug/bcachefs/$(basename "$1")/new_stripes"
 }
 
 # Two facts have to hold when umount starts, or an iteration proves nothing.
@@ -131,7 +138,7 @@ ec_umount_armed()
 
     sysfs="$1"
     status="$(cat "$sysfs/reconcile_status" 2>/dev/null || true)"
-    stripes="$(cat "$sysfs/internal/new_stripes" 2>/dev/null || true)"
+    stripes="$(cat "$(ec_new_stripes "$sysfs")" 2>/dev/null || true)"
 
     if [[ -z $status ]]; then
 	return 1
@@ -153,8 +160,8 @@ ec_dump_state()
     cat "$sysfs/reconcile_status" || true
     echo "--- reconcile_scan_pending ---"
     cat "$sysfs/reconcile_scan_pending" || true
-    echo "--- internal/new_stripes ---"
-    cat "$sysfs/internal/new_stripes" || true
+    echo "--- new_stripes ---"
+    cat "$(ec_new_stripes "$sysfs")" || true
     echo "--- pending reconcile work ---"
     bcachefs fs usage -h /mnt 2>&1 | grep -iE 'pending|stripe|erasure' || true
 }
@@ -248,8 +255,8 @@ test_ec_umount_reconcile_inflight()
 	mount -t bcachefs $devs /mnt
 
 	if ! sysfs="$(ec_sysfs_dir)"; then
-	    echo "FAILED: no sysfs dir with both reconcile_status and"
-	    echo "internal/new_stripes - the test cannot observe its own"
+	    echo "FAILED: no sysfs dir with reconcile_status, and debugfs"
+	    echo "new_stripes - the test cannot observe its own"
 	    echo "precondition, so it cannot report a negative"
 	    umount /mnt
 	    return 1
@@ -1607,7 +1614,7 @@ test_ec_stripe_buf_limit()
 
     mount -t bcachefs -o ec_stripe_buf_limit=1 $devs /mnt
 
-    local new_stripes=$(echo /sys/fs/bcachefs/*/internal/new_stripes)
+    local new_stripes=$(echo /sys/kernel/debug/bcachefs/*/new_stripes)
     local creates=$(echo /sys/fs/bcachefs/*/counters/stripe_create)
     if [[ ! -r $new_stripes || ! -r $creates ]]; then
 	echo "missing $new_stripes or $creates - can't tell a wedge from a"
