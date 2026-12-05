@@ -1040,6 +1040,10 @@ run_test_isolated()
     return $ret
 }
 
+# Hooks a test lib adds, run after each test with its name: what a mode
+# reports per test - the stack tracer's worst stack, say.
+[[ -v ktest_after_test_hooks ]] || ktest_after_test_hooks=()
+
 run_tests()
 {
     local tests_passed=()
@@ -1066,6 +1070,11 @@ run_tests()
 	local finish=$(date '+%s')
 
 	pkill -P $$ >/dev/null || true
+
+	local h
+	for h in "${ktest_after_test_hooks[@]}"; do
+	    "$h" "$i" || true
+	done
 
 	echo
 
