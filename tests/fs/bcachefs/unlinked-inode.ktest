@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+
+# Unlink a file in a snapshot's parent after writing through the snapshot, then
+# crash with the file still open. The inode must be on deleted_inodes, so the
+# next mount's delete_dead_inodes reaps it and fsck is clean.
+
+. $(dirname $(readlink -e "${BASH_SOURCE[0]}"))/bcachefs-test-libs.sh
+
+require-kernel-config BCACHEFS_FS=y
+
+config-scratch-devs 4G
+
+reboot_without_unmount()
+{
+    echo "$(</NR_REBOOTS)" > /EXPECTED_REBOOT
+    sync
+    echo b > /proc/sysrq-trigger
+    sleep 1000
+}
+
+test_unlinked_missing_from_deleted_list()
+{
+    set_watchdog 120
+    local dev=${ktest_scratch_dev[0]}
+
+    if [[ $(</NR_REBOOTS) = 1 ]]; then
+        run_quiet "" bcachefs format -f $dev
+        mount $dev /mnt
+
+        echo x > /mnt/f
+        bcachefs subvolume snapshot /mnt /mnt/snap
+        echo y > /mnt/snap/f     # gives the inherited version has_child_snapshot
+
+        exec 3</mnt/f            # don't let the VFS reap the unlinked inode
+        rm /mnt/f
+
+        reboot_without_unmount
+    fi
+
+    mount $dev /mnt
+    assert_output_has "recovering from unclean shutdown" dmesg
+    umount /mnt
+
+    bcachefs fsck -n $dev > "$ktest_tmp/fsck" 2>&1 || true
+    cat "$ktest_tmp/fsck"
+
+    if grep -qE "unlinked_inode_not_on_deleted_list|deleted_inode_but_clean" "$ktest_tmp/fsck"; then
+        echo "fsck found the crash-left unlinked inode off deleted_inodes (finding 10)" >&2
+        false
+    fi
+}
+
+main "$@"
