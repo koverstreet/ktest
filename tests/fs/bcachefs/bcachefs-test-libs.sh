@@ -560,6 +560,11 @@ antagonist_expensive_debug_checks()
     # This only exists if CONFIG_BCACHE_DEBUG is on
     cd /sys/module/bcachefs/parameters
 
+    # The parameters are the module's: killed while they're on, they'd stay on
+    # for every later test in the VM. The subtest's jobs are killed with TERM,
+    # this loop's sleep first, so the trap runs last.
+    trap 'expensive_debug_checks_set 0; exit' TERM
+
     while true; do
 	expensive_debug_checks_set 1
 	sleep 5
