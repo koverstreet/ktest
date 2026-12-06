@@ -600,6 +600,23 @@ test_ec_copygc_labels()
 		/sys/fs/bcachefs/*/counters/evacuate_bucket)"
     done
 
+    # Copygc doesn't start until a device is under 20% free, and whether one
+    # gets there in the rounds above depends on where data and cached copies
+    # land - so run a pass directly, over the fragmented buckets the rounds
+    # left on tri. Trees without the knob rely on the rounds alone.
+    local trigger=$(echo /sys/fs/bcachefs/*/internal/trigger_copygc)
+    if [[ -w $trigger ]]; then
+	echo 1 > "$trigger"
+
+	local t
+	for t in $(seq 30); do
+	    (( $(awk '/since mount/ {print $3}' /sys/fs/bcachefs/*/counters/evacuate_bucket) )) && break
+	    sleep 1
+	done
+	echo "after trigger_copygc: evacuate_bucket $(awk '/since mount/ {print $3}' \
+		/sys/fs/bcachefs/*/counters/evacuate_bucket)"
+    fi
+
     sync
     bcachefs fs usage -h /mnt
 
