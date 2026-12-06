@@ -1721,33 +1721,6 @@ test_no_keys_interior_owns_keys()
     echo "no_keys interior $victim survived with its keys"
 }
 
-# What an interrupted subvolume deletion leaves on disk, built by
-# interrupting one.
-#
-# delete_dead_snapshot_keys_v2() sweeps in two phases: it walks the inodes
-# btree and, for every inode at a dying snapshot, deletes that inode's
-# extents/dirents/xattrs/damage keys - then deletes the inode keys
-# themselves. The inodes are the index for the first phase, so the gap
-# between the phases is the last point at which anything the sweep missed
-# is still findable. bail_before_inodes stops it exactly there.
-#
-# So this is the real pipeline stopped mid-stride, not a hand-built state:
-# subvolume gone, the dying snapshot's own content swept, its inodes still
-# present, nodes still live and still marked for deletion. fsck's job is to
-# finish what the deletion started.
-#
-# The subvolume really was deleted, by request, so snap-2 is legitimately
-# absent afterwards and stays skipped; every other snapshot must be intact.
-#
-# Expect fsck to print several
-#   fsck counted i_sectors wrong: got 0 should be N
-# for files in the surviving neighbour, and to pass anyway. That is fsck's
-# extent walk disagreeing with its own recount, not damage: check_extents.c
-# picks the inode entry for a key through bch2_snapshot_redundant_interior()
-# but counts into it using the raw snapshot, and those two views differ
-# exactly while a collapse is unfinished - which is the state this test
-# builds. The recount wins, the inode is untouched, fsck exits 0. Tracked
-# separately; if those lines disappear, that bug got fixed, not this test.
 # Delete subvolumes under /mnt and run the deletion, stopped before the inode
 # keys move: interrupt_snapshot_deletion <subvol>...
 interrupt_snapshot_deletion()
@@ -1781,6 +1754,33 @@ interrupt_snapshot_deletion()
     trap - EXIT
 }
 
+# What an interrupted subvolume deletion leaves on disk, built by
+# interrupting one.
+#
+# delete_dead_snapshot_keys_v2() sweeps in two phases: it walks the inodes
+# btree and, for every inode at a dying snapshot, deletes that inode's
+# extents/dirents/xattrs/damage keys - then deletes the inode keys
+# themselves. The inodes are the index for the first phase, so the gap
+# between the phases is the last point at which anything the sweep missed
+# is still findable. bail_before_inodes stops it exactly there.
+#
+# So this is the real pipeline stopped mid-stride, not a hand-built state:
+# subvolume gone, the dying snapshot's own content swept, its inodes still
+# present, nodes still live and still marked for deletion. fsck's job is to
+# finish what the deletion started.
+#
+# The subvolume really was deleted, by request, so snap-2 is legitimately
+# absent afterwards and stays skipped; every other snapshot must be intact.
+#
+# Expect fsck to print several
+#   fsck counted i_sectors wrong: got 0 should be N
+# for files in the surviving neighbour, and to pass anyway. That is fsck's
+# extent walk disagreeing with its own recount, not damage: check_extents.c
+# picks the inode entry for a key through bch2_snapshot_redundant_interior()
+# but counts into it using the raw snapshot, and those two views differ
+# exactly while a collapse is unfinished - which is the state this test
+# builds. The recount wins, the inode is untouched, fsck exits 0. Tracked
+# separately; if those lines disappear, that bug got fixed, not this test.
 test_interrupted_deletion()
 {
     setup_snapshot_tree
@@ -2052,7 +2052,7 @@ build_deleted_original()
     bcachefs subvolume snapshot /mnt/orig /mnt/snap-b
 
     bcachefs subvolume delete /mnt/orig
-    sleep 1
+    wait_nr_unlinked_subvols 0 30
     echo 1 > /sys/fs/bcachefs/*/internal/trigger_delete_dead_snapshots
 
     capture_state $MANIFEST
