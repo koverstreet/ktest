@@ -473,11 +473,9 @@ start_vm()
     checkdep socat
     checkdep $QEMU_BIN $QEMU_PACKAGE
     # Debian and Arch install virtiofsd off $PATH, in /usr/libexec and /usr/lib.
-    local virtiofsd
-    if ! virtiofsd=$(PATH=$PATH:/usr/libexec:/usr/lib command -v virtiofsd); then
-	echo "virtiofsd not found in \$PATH, /usr/libexec or /usr/lib" >&2
-	exit 1
-    fi
+    local virtiofsd_path=$PATH:/usr/libexec:/usr/lib virtiofsd
+    PATH=$virtiofsd_path checkdep virtiofsd
+    virtiofsd=$(PATH=$virtiofsd_path command -v virtiofsd)
     check_root_image_exists
 
     if [[ -z $ktest_kernel_binary ]]; then
