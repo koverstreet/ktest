@@ -2697,5 +2697,93 @@ test_ec_pending_after_device_add()
     bcachefs_test_end_checks --ratio=8 ${ktest_scratch_dev[0]}
 }
 
+# Erasure coded data in stripes with $1 parity blocks, from fs usage's
+# "Erasure coded (data+parity)" rows: "3+1:", "4+2:", ...
+ec_data_at_parity()
+{
+    bcachefs fs usage -f replicas /mnt |
+	awk -v p="$1" '/^Erasure coded/			{ on = 1; next }
+		       on && /^$/				{ exit }
+		       on && split($1, a, /[+:]/) == 3 && a[2] == p	{ n += $2 }
+		       END					{ print n + 0 }'
+}
+
+# User data in replicas entries below durability $1, from fs usage's rows:
+# "user: <required>/<total> <durability> [devs] <size>". Per entry, not per
+# extent: a plain copy beside a stripe pointer is its own row.
+user_below_durability()
+{
+    bcachefs fs usage -f replicas /mnt |
+	awk -v d="$1" '$1 == "user:" && $3 < d { n += $NF } END { print n + 0 }'
+}
+
+# tools#884 (rkjnsn, ozboss; hao123 in the field): raising data_replicas on an
+# erasure coded filesystem leaves data in stripes of the old parity, and
+# pending. Existing stripes should get restriped.
+#
+# ozboss's reproducer: with four devices every 3+1 stripe spans all of them.
+# Reconcile raises an extent's durability by adding a plain copy, avoiding only
+# the device of the extent's own pointer - so every extra copy would land on a
+# device of its own stripe, and the extents are parked as pending, where they
+# stay. One extent also stays hipri without being parked, waiting on a stripe
+# that never fills, and reconcile spins on it - the watchdog's.
+test_ec_raise_parity()
+{
+    set_watchdog 300
+
+    local devs=("${ktest_scratch_dev[@]:0:4}")
+
+    run_quiet "" bcachefs format -f		\
+	--erasure_code				\
+	--replicas=2				\
+	"${devs[@]}"
+    mount -t bcachefs "$(join_by : "${devs[@]}")" /mnt
+
+    head -c 64M /dev/urandom > /mnt/f
+    sync
+    timeout 120 bcachefs reconcile wait -t replicas /mnt || true
+    local sum=$(md5sum < /mnt/f)
+
+    bcachefs fs usage -f replicas /mnt
+    if [[ $(ec_data_at_parity 1) == 0 ]]; then
+	echo "NOT ARMED: no data in 1-parity stripes before raising"
+	echo "data_replicas - this run tests nothing"
+	return 1
+    fi
+
+    bcachefs set-fs-option --data_replicas=3 /mnt
+    timeout 120 bcachefs reconcile wait /mnt || true
+
+    bcachefs reconcile status /mnt
+    bcachefs fs usage -f replicas /mnt
+
+    local ret=0
+    local old=$(ec_data_at_parity 1) low=$(user_below_durability 3) pending=$(ec_reconcile_work pending)
+    if [[ $old != 0 ]]; then
+	echo "ERROR: $old of data still in 1-parity stripes after raising"
+	echo "data_replicas to 3"
+	ret=1
+    fi
+    if [[ $low != 0 ]]; then
+	echo "ERROR: $low of user data in replicas entries below durability 3"
+	echo "(1-parity stripes, or plain copies beside a stripe pointer)"
+	ret=1
+    fi
+    if [[ $pending != 0 ]]; then
+	echo "ERROR: $pending of reconcile work left pending"
+	ret=1
+    fi
+
+    if [[ $(md5sum < /mnt/f) != "$sum" ]]; then
+	echo "ERROR: data changed"
+	return 1
+    fi
+
+    umount /mnt
+    bcachefs fsck -ny "${devs[@]}"
+    bcachefs_test_end_checks ${devs[0]}
+    return $ret
+}
+
 
 main "$@"
