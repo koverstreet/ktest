@@ -124,9 +124,9 @@ test_prjquota()
     #setquota -t 60 60 /mnt
     setquota -P q1 256M 512M 64 128 /mnt
 
-    # dd creates q1/foo itself, after setproject, so it inherits q1's project
-    # id. A file created before setproject stays in project 0, and writes to it
-    # wouldn't count against this limit at all.
+    # dd creates q1/foo after setproject, so it inherits q1's project id and
+    # its writes count against q1's limit. (setproject recurses, so a file
+    # already in q1 would have been given the id too.)
     echo "testing direct writes"
     assert_fails_with "Disk quota exceeded" $as_user dd if=/dev/zero of=/mnt/q1/foo bs=1M count=1024 oflag=direct
     repquota -P -s /mnt
@@ -163,9 +163,9 @@ test_prjquota_multidevices()
     #setquota -t 60 60 /mnt
     setquota -P q1 256M 512M 64 128 /mnt
 
-    # dd creates q1/foo itself, after setproject, so it inherits q1's project
-    # id. A file created before setproject stays in project 0, and writes to it
-    # wouldn't count against this limit at all.
+    # dd creates q1/foo after setproject, so it inherits q1's project id and
+    # its writes count against q1's limit. (setproject recurses, so a file
+    # already in q1 would have been given the id too.)
     echo "testing direct writes"
     assert_fails_with "Disk quota exceeded" $as_user dd if=/dev/zero of=/mnt/q1/foo bs=1M count=1024 oflag=direct
     repquota -P -s /mnt
