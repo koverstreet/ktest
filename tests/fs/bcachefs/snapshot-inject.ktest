@@ -2107,10 +2107,10 @@ test_deleted_original_after_snapshots()
 {
     build_deleted_original
 
-    # inode_unreachable and inode_dir_wrong_nlink are the self-reattach and
-    # its lost+found showing up under every snapshot root; the assertion
-    # below is what rejects that, not the counters.
-    ktest_expect_sb_errors="inode_bi_subvol_missing|inode_unreachable|inode_dir_wrong_nlink"
+    # The stale version's backpointer names the original's dirent, which is
+    # gone: cleared, and that's all - it's history, not to be reattached.
+    # inode_unreachable here would be the self-reattach.
+    ktest_expect_sb_errors="inode_points_to_missing_dirent"
 
     check_fsck repair
 
