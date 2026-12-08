@@ -1231,6 +1231,46 @@ pub fn branch_entries(results: Vec<CommitResults>) -> Vec<BranchEntry> {
         .collect()
 }
 
+/// The lines of @results' tests' logs - as the CI stored them in output_dir -
+/// that match @pattern, commit by commit in @results' order: failed tests'
+/// logs only, unless @all. Shared by the cgi's grep view and ci-status.
+pub fn grep_logs(ktest: &Ktestrc, results: &[CommitResults], pattern: &Regex, all: bool)
+    -> Vec<api::LogMatch>
+{
+    let logs: Vec<(&str, &str)> = results.iter()
+        .flat_map(|r| r.tests.iter()
+            .filter(|(_, t)| t.status == TestStatus::Failed || (all && t.status == TestStatus::Passed))
+            .map(|(name, _)| (r.id.as_str(), name.as_str())))
+        .collect();
+
+    let grep_one = |(commit, test): &(&str, &str)| -> Vec<api::LogMatch> {
+        let path = ktest.output_dir.join(commit).join(test).join("log.br");
+        let Ok(f) = File::open(&path) else { return Vec::new() };
+        let mut log = Vec::new();
+        if brotli::Decompressor::new(f, 4096).read_to_end(&mut log).is_err() {
+            return Vec::new();
+        }
+        String::from_utf8_lossy(&log).lines()
+            .filter(|l| pattern.is_match(l))
+            .map(|l| api::LogMatch { commit: commit.to_string(), test: test.to_string(), line: l.to_string() })
+            .collect()
+    };
+
+    // decompressing is the cost: a few threads, results kept in order
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let found: Vec<Mutex<Vec<api::LogMatch>>> = logs.iter().map(|_| Mutex::new(Vec::new())).collect();
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(l) = logs.get(i) else { break };
+                *found[i].lock().unwrap() = grep_one(l);
+            });
+        }
+    });
+    found.into_iter().flat_map(|m| m.into_inner().unwrap()).collect()
+}
+
 pub fn count_status(tests: &TestResultsMap, status: TestStatus) -> u32 {
     tests.iter().filter(|x| x.1.status == status).count() as u32
 }

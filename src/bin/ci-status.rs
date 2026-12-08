@@ -38,6 +38,11 @@ struct Args {
     /// Output as JSON
     #[arg(long, global = true)]
     json: bool,
+
+    /// Only tests whose name matches this regex: log counts only those,
+    /// show and grep look only at those
+    #[arg(long, short, global = true)]
+    test: Option<String>,
 }
 
 // ---- server mode: the dashboard's format=json API (ci_cgi::api) ------------
@@ -61,11 +66,18 @@ fn server_get<T: serde::de::DeserializeOwned>(url: &str) -> anyhow::Result<T> {
     Ok(serde_json::from_slice(&body)?)
 }
 
-fn server_log(dashboard: &str, user: &str, branch: &str) -> anyhow::Result<Vec<BranchEntry>> {
-    server_get(&format!(
-        "{}?user={}&branch={}&format=json",
-        dashboard, user, branch
-    ))
+/// A dashboard query, the test filter passed on: the server applies it.
+fn server_url(dashboard: &str, params: &[(&str, &str)], test: Option<&str>) -> anyhow::Result<reqwest::Url> {
+    let mut url = reqwest::Url::parse_with_params(dashboard, params)?;
+    if let Some(test) = test {
+        url.query_pairs_mut().append_pair("test", test);
+    }
+    url.query_pairs_mut().append_pair("format", "json");
+    Ok(url)
+}
+
+fn server_log(dashboard: &str, user: &str, branch: &str, test: Option<&str>) -> anyhow::Result<Vec<BranchEntry>> {
+    server_get(server_url(dashboard, &[("user", user), ("branch", branch)], test)?.as_str())
 }
 
 fn server_show(
@@ -73,11 +85,9 @@ fn server_show(
     user: &str,
     branch: &str,
     commit: &str,
+    test: Option<&str>,
 ) -> anyhow::Result<api::CommitTests> {
-    server_get(&format!(
-        "{}?user={}&branch={}&commit={}&format=json",
-        dashboard, user, branch, commit
-    ))
+    server_get(server_url(dashboard, &[("user", user), ("branch", branch), ("commit", commit)], test)?.as_str())
 }
 
 fn server_branches(dashboard: &str, user: &str) -> anyhow::Result<api::UserBranches> {
@@ -109,6 +119,16 @@ enum Command {
         /// Show full log instead of summary
         #[arg(long, short)]
         full: bool,
+    },
+    /// Search the logs of a branch's tests (--branch; --test to narrow) for
+    /// a regex: each matching line as commit, test, line. Failed tests'
+    /// logs only, unless --all. With --user the server searches them.
+    Grep {
+        /// Regex to search the logs for
+        pattern: String,
+        /// Passed tests' logs too: a test that repaired what it hit passes
+        #[arg(long)]
+        all: bool,
     },
     /// Fetch CI user config from server
     PullConfig,
@@ -192,6 +212,7 @@ fn resolve_commit_prefix(ktest: &Ktestrc, prefix: &str) -> anyhow::Result<String
 
 fn cmd_log(
     branch: &str,
+    tests: &regex::Regex,
     ktest: &Ktestrc,
     json: bool,
 ) -> anyhow::Result<()> {
@@ -202,8 +223,7 @@ fn cmd_log(
 
     let repo = open_branch_repo(ktest, branch)?;
     let gitref = resolve_branch(&repo, ktest, branch)?;
-    let all = regex::Regex::new("").unwrap();
-    let results = branch_get_results(&repo, ktest, None, None, Some(&gitref), &all)
+    let results = branch_get_results(&repo, ktest, None, None, Some(&gitref), tests)
         .map_err(|e| anyhow::anyhow!(e))?;
 
     let entries = branch_entries(results);
@@ -251,6 +271,7 @@ fn render_log(entries: &[BranchEntry], branch: &str, json: bool) -> anyhow::Resu
 
 fn cmd_show(
     commit: &str,
+    tests: &regex::Regex,
     ktest: &Ktestrc,
     json: bool,
 ) -> anyhow::Result<()> {
@@ -264,6 +285,7 @@ fn cmd_show(
         tests: full
             .tests
             .iter()
+            .filter(|(name, _)| tests.is_match(name))
             .map(|(name, r)| api::TestEntry {
                 name: name.clone(),
                 status: r.status.to_str().to_string(),
@@ -405,11 +427,12 @@ fn cmd_branches(ktest: &Ktestrc, json: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A log, as text: the console's escape sequences aren't always UTF-8.
 fn decompress_brotli(data: &[u8]) -> anyhow::Result<String> {
     let mut decoder = brotli::Decompressor::new(data, 4096);
-    let mut output = String::new();
-    decoder.read_to_string(&mut output)?;
-    Ok(output)
+    let mut output = Vec::new();
+    decoder.read_to_end(&mut output)?;
+    Ok(String::from_utf8_lossy(&output).into_owned())
 }
 
 fn fetch_log(ktest: &Ktestrc, commit: &str, test: &str, full: bool) -> anyhow::Result<String> {
@@ -503,6 +526,44 @@ fn cmd_logs(
     Ok(())
 }
 
+fn server_grep(
+    dashboard: &str,
+    user: &str,
+    branch: &str,
+    test: Option<&str>,
+    pattern: &str,
+    all: bool,
+) -> anyhow::Result<Vec<api::LogMatch>> {
+    let mut params = vec![("user", user), ("branch", branch), ("grep", pattern)];
+    if all {
+        params.push(("all", "1"));
+    }
+    server_get(server_url(dashboard, &params, test)?.as_str())
+}
+
+fn cmd_grep(branch: &str, test: &regex::Regex, pattern: &str, all: bool, ktest: &Ktestrc)
+    -> anyhow::Result<Vec<api::LogMatch>>
+{
+    let pattern = regex::Regex::new(pattern)?;
+    let repo = open_branch_repo(ktest, branch)?;
+    let gitref = resolve_branch(&repo, ktest, branch)?;
+    let results = branch_get_results(&repo, ktest, None, None, Some(&gitref), test)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    Ok(ci_cgi::grep_logs(ktest, &results, &pattern, all))
+}
+
+fn render_grep(matches: &[api::LogMatch], json: bool) -> anyhow::Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(matches)?);
+        return Ok(());
+    }
+    for m in matches {
+        println!("{} {}: {}", &m.commit[..m.commit.len().min(12)], m.test, m.line);
+    }
+    eprintln!("{} matching lines", matches.len());
+    Ok(())
+}
+
 fn main() {
     // expected failures (bad ref, missing log, no config) print as one
     // clean line; returning Err from main Debug-prints the whole anyhow
@@ -518,18 +579,24 @@ fn run() -> anyhow::Result<()> {
 
     // --user: pure server mode. Everything over HTTPS from the dashboard;
     // no local repos, no results mirror, no config required.
+    let test = args.test.as_deref();
+    let branch = || args.branch.as_deref().ok_or_else(|| {
+        anyhow::anyhow!("needs --branch (the server resolves commits per-branch)")
+    });
+
     if let Some(ref user) = args.user {
         return match args.command {
             Command::Log { ref branch } => {
-                let entries = server_log(&args.dashboard, user, branch)?;
+                let entries = server_log(&args.dashboard, user, branch, test)?;
                 render_log(&entries, branch, args.json)
             }
             Command::Show { ref commit } => {
-                let branch = args.branch.as_deref().ok_or_else(|| {
-                    anyhow::anyhow!("show --user needs --branch (the server resolves commits per-branch)")
-                })?;
-                let detail = server_show(&args.dashboard, user, branch, commit)?;
+                let detail = server_show(&args.dashboard, user, branch()?, commit, test)?;
                 render_show(&detail, args.json)
+            }
+            Command::Grep { ref pattern, all } => {
+                let matches = server_grep(&args.dashboard, user, branch()?, test, pattern, all)?;
+                render_grep(&matches, args.json)
             }
             Command::Branches => {
                 let b = server_branches(&args.dashboard, user)?;
@@ -542,26 +609,32 @@ fn run() -> anyhow::Result<()> {
                 }
                 Ok(())
             }
-            _ => anyhow::bail!("--user mode supports log, show, and branches"),
+            _ => anyhow::bail!("--user mode supports log, show, grep and branches"),
         };
     }
 
     let mut ktest = ktestrc_read()?;
 
     // --remote overrides ci_url from config
-    if let Some(url) = args.remote {
-        ktest.ci_url = Some(url);
+    if let Some(ref url) = args.remote {
+        ktest.ci_url = Some(url.clone());
     }
 
+    let tests = regex::Regex::new(test.unwrap_or(""))?;
+
     match args.command {
-        Command::Log { branch } => {
-            cmd_log(&branch, &ktest, args.json)
+        Command::Log { ref branch } => {
+            cmd_log(branch, &tests, &ktest, args.json)
         }
-        Command::Show { commit } => {
-            cmd_show(&commit, &ktest, args.json)
+        Command::Show { ref commit } => {
+            cmd_show(commit, &tests, &ktest, args.json)
         }
-        Command::Logs { commit, test, full } => {
-            cmd_logs(&commit, test.as_deref(), full, &ktest)
+        Command::Grep { ref pattern, all } => {
+            let matches = cmd_grep(branch()?, &tests, pattern, all, &ktest)?;
+            render_grep(&matches, args.json)
+        }
+        Command::Logs { ref commit, ref test, full } => {
+            cmd_logs(commit, test.as_deref(), full, &ktest)
         }
         Command::Branches => {
             cmd_branches(&ktest, args.json)

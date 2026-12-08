@@ -103,6 +103,10 @@ struct Ci {
     branch: Option<String>,
     commit: Option<String>,
     tests_matching: Regex,
+    /// grep=: search the matching tests' logs for this - failed tests',
+    /// and passed tests' too with `all`
+    grep: Option<Regex>,
+    all: bool,
     /// format=json: machine-readable variants of every view, the
     /// contract ci-status's server mode consumes (src/api.rs)
     json: bool,
@@ -270,6 +274,44 @@ mod single_test_stats_tests {
         assert_eq!(single_test_stats(&commits), None);
         assert_eq!(single_test_stats(&[]), None);
     }
+}
+
+/// grep=: the logs of the branch's tests - those matching test=, failed
+/// unless `all` - searched on the server, where they are.
+fn ci_grep(ci: &Ci) -> cgi::Response {
+    let results = match ci_branch_get_results(ci) {
+        Ok(r) => r,
+        Err(e) => return if ci.json { json_error(e) } else { error_response(e) },
+    };
+    let pattern = ci.grep.as_ref().expect("ci_grep() is for grep= queries");
+    let matches = ci_cgi::grep_logs(&ci.rc.ktest, &results, pattern, ci.all);
+
+    if ci.json {
+        return json_response(&matches);
+    }
+
+    fn html(s: &str) -> String {
+        s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    }
+
+    let mut out = String::new();
+    writeln!(&mut out, "<!DOCTYPE HTML>").unwrap();
+    writeln!(&mut out, "<html><head><title>grep {}</title></head>", html(pattern.as_str())).unwrap();
+    writeln!(&mut out, "<link href=\"{}\" rel=\"stylesheet\">", ci.stylesheet).unwrap();
+    writeln!(&mut out, "<body><div class=\"container\">").unwrap();
+    search_form(&mut out, ci);
+    writeln!(&mut out, "<p>{} matching lines for <code>{}</code></p>", matches.len(), html(pattern.as_str())).unwrap();
+    writeln!(&mut out, "<table class=\"table\">").unwrap();
+    for m in &matches {
+        writeln!(&mut out,
+            "<tr><td><a href=\"{}?user={}&branch={}&commit={}\">{}</a></td>\
+             <td><a href=c/{}/{}/log.br>{}</a></td><td><code>{}</code></td></tr>",
+            ci.script_name, ci.user.as_deref().unwrap_or(""), ci.branch.as_deref().unwrap_or(""),
+            m.commit, &m.commit[..m.commit.len().min(14)],
+            m.commit, m.test, html(&m.test), html(&m.line)).unwrap();
+    }
+    writeln!(&mut out, "</table></div></body></html>").unwrap();
+    cgi::html_response(200, out)
 }
 
 fn ci_log(ci: &Ci) -> cgi::Response {
@@ -1007,10 +1049,27 @@ cgi::cgi_main! {|request: cgi::Request| -> cgi::Response {
     }
 
     let query_string = cgi_header_get(&request, "x-cgi-query-string");
-    let query: std::collections::HashMap<_, _> =
-        querystring::querify(&query_string).into_iter().collect();
+    // values as a form sends them - '+' a space, %XX a byte - which is how a
+    // regex arrives from the search box or ci-status; one typed into the URL
+    // by hand passes through as it was
+    let query: std::collections::HashMap<&str, String> = querystring::querify(&query_string)
+        .into_iter()
+        .map(|(k, v)| {
+            let v = v.replace('+', " ");
+            (k, percent_encoding::percent_decode_str(&v).decode_utf8_lossy().into_owned())
+        })
+        .collect();
+    let json = query.get("format").is_some_and(|f| f == "json");
 
-    let tests_matching = query.get("test").unwrap_or(&"");
+    let tests_matching = query.get("test").map(String::as_str).unwrap_or("");
+
+    let grep = match query.get("grep").filter(|g| !g.is_empty()).map(|g| Regex::new(g)).transpose() {
+        Ok(g) => g,
+        Err(e) => {
+            let e = format!("grep: {e}");
+            return if json { json_error(e) } else { error_response(e) };
+        }
+    };
 
     /* The dashboard handles multiple repos (linux, bcachefs-tools, ...) —
      * pick the right one for the current (user, branch) request. Mirrors
@@ -1018,8 +1077,8 @@ cgi::cgi_main! {|request: cgi::Request| -> cgi::Response {
     let repo_path = (|| -> Option<&std::path::Path> {
         let user = query.get("user")?;
         let branch = query.get("branch")?;
-        let userrc = rc.users.get(*user)?.as_ref().ok()?;
-        let branchconfig = userrc.branches.get(*branch)?;
+        let userrc = rc.users.get(user)?.as_ref().ok()?;
+        let branchconfig = userrc.branches.get(branch)?;
         rc.ktest.repo_path(&branchconfig.repo)
     })().unwrap_or(rc.ktest.linux_repo.as_path());
 
@@ -1039,14 +1098,18 @@ cgi::cgi_main! {|request: cgi::Request| -> cgi::Response {
         branch:             query.get("branch").map(|x| x.to_string()),
         commit:             query.get("commit").map(|x| x.to_string()),
         tests_matching:     Regex::new(tests_matching).unwrap_or(Regex::new("").unwrap()),
-        json:               query.get("format").map(|f| *f == "json").unwrap_or(false),
+        grep:               grep,
+        all:                query_string.split('&').any(|p| p == "all" || p.starts_with("all=")),
+        json:               json,
     };
 
     // querify() drops a bare key with no '=', so check the raw string.
     if query_string.split('&').any(|p| p == "status" || p.starts_with("status=")) {
         ci_status_page(&ci)
     } else if ci.user.is_some() {
-        if ci.commit.is_some() {
+        if ci.grep.is_some() && ci.branch.is_some() {
+            ci_grep(&ci)
+        } else if ci.commit.is_some() {
             ci_commit(&ci)
         } else if ci.branch.is_some() {
             ci_log(&ci)

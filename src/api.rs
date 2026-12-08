@@ -39,6 +39,15 @@ pub struct UserBranches {
     pub branches: Vec<String>,
 }
 
+/// A line of a test's log matching a search
+/// (`?user=X&branch=Y&grep=REGEX[&test=REGEX][&all]&format=json`).
+#[derive(Debug, Serialize, Deserialize)]
+pub struct LogMatch {
+    pub commit: String,
+    pub test: String,
+    pub line: String,
+}
+
 /// JSON-mode error body; non-2xx responses carry this.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ApiError {

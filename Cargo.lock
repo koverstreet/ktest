@@ -230,6 +230,7 @@ dependencies = [
  "json-five",
  "libc",
  "memmap",
+ "percent-encoding",
  "querystring",
  "regex",
  "reqwest",

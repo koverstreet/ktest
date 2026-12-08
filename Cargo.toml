@@ -26,6 +26,7 @@ serde_json = "1.0.132"
 reqwest = { version = "0.12.*", default-features = false, features = ["blocking", "rustls-tls"] }
 json-five = "0.3"
 brotli = "8"
+percent-encoding = "2"
 # The distro kernel fetcher is its own crate now (single source of truth,
 # consumed by ktest and bcachefs-module-server). Its deps (reqwest, the
 # decompression/archive crates, etc.) come with it, so they're dropped here.
