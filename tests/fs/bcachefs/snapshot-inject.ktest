@@ -2043,10 +2043,13 @@ test_interrupted_collapse_replaced_file_churn_userspace()
 # tree's own root.
 
 ROOT_INUM=
+REATTACH_FILE=
 
 # orig (subvol 2, root ROOT_INUM) snapshotted to snap-a (3) and snap-b (4),
 # then deleted; unmounted with the stale root version checked to be there,
-# and stripped as fsck used to.
+# and stripped as fsck used to. With "lostfound", orig also gets a lost+found
+# holding a file named for its root (REATTACH_FILE), whose dirent the caller
+# turns into the reattach.
 build_deleted_original()
 {
     run_quiet "" bcachefs format -f ${ktest_scratch_dev[0]}
@@ -2055,6 +2058,12 @@ build_deleted_original()
     bcachefs subvolume create /mnt/orig
     echo orig-data > /mnt/orig/file
     ROOT_INUM=$(stat -c %i /mnt/orig)
+
+    if [[ ${1:-} = lostfound ]]; then
+	mkdir /mnt/orig/lost+found
+	touch /mnt/orig/lost+found/$ROOT_INUM
+	REATTACH_FILE=$(stat -c %i /mnt/orig/lost+found/$ROOT_INUM)
+    fi
 
     # snap-* so walk_subvols lists them as subvolume roots:
     bcachefs subvolume snapshot /mnt/orig /mnt/snap-a
@@ -2128,42 +2137,48 @@ test_deleted_original_after_snapshots()
 # instead of whiteouting the new dirent in their snapshot it points them at
 # it - and check_inodes clearing a root's backpointer earlier in the same
 # run (inode_points_to_missing_dirent, 204 of them in the report) is what
-# leaves them that way. Model that outcome on top of the repaired image:
-# drop the two whiteouts and point both roots at the reattach dirent.
+# leaves them that way.
 #
-# From there fsck alternates and never converges. check_inodes resolves a
-# root's backpointer through its parent subvolume's leaf, which is in
-# another tree, finds nothing and clears it. check_dirents walks the
-# dirent's descendant versions, restores the backpointer
-# (inode_dir_missing_backpointer) and retypes the dirent DT_SUBVOL for a
-# target whose parent subvolume can't see it, so the next run clears it
-# again.
+# fsck doesn't make the reattach any more, so the test does: lost+found
+# made in orig before the snapshots, at what becomes the interior node, and
+# a file in it named for the root, its dirent pointed at the root's stale
+# version and the file deleted. Then both roots are pointed at it.
+#
+# From there fsck used to alternate and never converge: check_inodes cleared
+# a root's backpointer, which it resolves in the parent subvolume, and
+# check_dirents, resolving it in the root's own tree, pointed it back at the
+# lost+found dirent and retyped that DT_SUBVOL. Now check_inodes clears it,
+# check_dirents restores each root's real name (inode_dir_missing_backpointer)
+# and, seeing two, removes the lost+found one (inode_dir_multiple_links),
+# clearing the stale version's backpointer to it.
 test_deleted_original_after_snapshots_repointed()
 {
-    build_deleted_original
+    build_deleted_original lostfound
 
-    bcachefs fsck -y ${ktest_scratch_dev[0]} || true
-
+    local interior=$(snap_field $(subvol_snapshot 3) parent)
     local pos=$(dirent_pos $ROOT_INUM)
-    if [[ -z $pos ]]; then
-	echo "TEST FAILED: fsck didn't reattach the root version - nothing to model"
+    if [[ $pos != *:*:$interior ]]; then
+	echo "TEST FAILED: no dirent $ROOT_INUM at the interior node $interior ('$pos')"
 	exit 1
     fi
     local lostfound=${pos%%:*}
     local rest=${pos#*:}
     local off=${rest%%:*}
 
+    kvdb_rw -c "update dirents $pos d_inum=$ROOT_INUM d_type=4" \
+	    -c "set inodes 0:$REATTACH_FILE:$interior deleted" \
+	    -c "update inodes 0:$ROOT_INUM:$interior bi_dir=$lostfound bi_dir_offset=$off"
+
     local leaf
     for leaf in $(subvol_snapshot 3) $(subvol_snapshot 4); do
-	kvdb_rw -c "set dirents $lostfound:$off:$leaf deleted" \
-		-c "update inodes 0:$ROOT_INUM:$leaf bi_dir=$lostfound bi_dir_offset=$off"
+	kvdb_rw -c "update inodes 0:$ROOT_INUM:$leaf bi_dir=$lostfound bi_dir_offset=$off"
     done
 
     echo "=== post-surgery:"
     dump_root_versions
     assert_output_lacks "type whiteout $lostfound:$off:" kvdb -c 'list dirents'
 
-    ktest_expect_sb_errors="inode_bi_subvol_missing|inode_unreachable|inode_dir_wrong_nlink|inode_points_to_missing_dirent|inode_dir_missing_backpointer|dirent_d_type_wrong|dirent_not_visible_in_parent_subvol|subvol_fs_path_parent_wrong"
+    ktest_expect_sb_errors="inode_points_to_missing_dirent|inode_dir_missing_backpointer|inode_dir_multiple_links"
 
     check_fsck repair
 
