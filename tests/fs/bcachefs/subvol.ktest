@@ -496,10 +496,12 @@ test_subvol_unlinked_resumed_at_mount()
 # all of them to be freed. An inode looked up after that isn't marked: once
 # its user is gone it sits unused in the inode cache - its dentry pinning the
 # subvolume root's - until memory reclaim gets to it, with the worker waiting
-# on it and every later deletion queued behind.
+# on it and every later deletion queued behind. A name that isn't there leaves
+# a negative dentry, which pins its directory the same way.
 #
 # The walker's working directory holds the subvolume root while the worker
-# marks; its lookups come after.
+# marks; its lookups, of names that are there and names that aren't, come
+# after.
 test_subvol_delete_walker_after_mark()
 {
     local fifo=$(mktemp -u)
@@ -520,6 +522,7 @@ test_subvol_delete_walker_after_mark()
 	read < $fifo
 	for i in $(seq 1 16); do
 	    stat f$i > /dev/null
+	    stat nosuch$i > /dev/null 2>&1 || true
 	done
     ) &
     local walker=$!
