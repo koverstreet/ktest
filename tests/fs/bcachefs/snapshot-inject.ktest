@@ -2201,7 +2201,8 @@ test_unlinked_subvol()
 # the collector then went fs_inconsistent -> emergency-RO on the state
 # fsck itself created, wedging the pair forever), and since
 # delete_dead_snapshots runs in fsck, the deletion must simply complete:
-# tombstone and node reaped, second fsck clean.
+# node reaped, second fsck clean. The tombstone stays - for good, so its
+# ID is never reused.
 #
 # check_fsck doesn't fit here: it requires fsck to detect corruption, and
 # this state isn't corruption. fsck may exit 0 or 1 (the field-only
@@ -2241,9 +2242,8 @@ test_fsck_inflight_deletion()
 	exit 1
     fi
 
-    # Deletion must have completed, not wedged:
-    if [[ -n $(subvol_field 4 state) ]]; then
-	echo "TEST FAILED: tombstone subvolume survived fsck - deletion did not complete"
+    if [[ $(subvol_field 4 state) != $STATE_V_DELETED ]]; then
+	echo "TEST FAILED: subvol 4 not a deleted tombstone after fsck, got '$(subvol_field 4 state)'"
 	exit 1
     fi
     # Numeric: snap_field returns the raw state word, so comparing against
@@ -3230,8 +3230,8 @@ test_state_zeroed_whole_fs()
 # "referenced -> live" fallback diverge: snap-2's node is will_delete (a state
 # the snapshot flags encode), but its subvolume still references it, so the
 # fallback would revive it. The deletion must COMPLETE, not resurrect - so this
-# checks the tombstone is reaped, which skip_snaps alone can't (it masks a
-# revived snap-2).
+# checks subvol 4 is still a deleted tombstone, which skip_snaps alone can't
+# (it masks a revived snap-2).
 #
 # The hard half: the subvolume flags encode only unlinked/live (there is no
 # legacy 'deleted' bit - bch2_subvolume_state_set only sets UNLINKED for the
@@ -3262,10 +3262,11 @@ test_state_zeroed_pending_deletion()
 	exit 1
     fi
 
-    # The pending deletion must complete - subvol 4's tombstone reaped, not
-    # revived. A surviving subvol 4 means the deletion was reverted.
-    if [[ -n $(subvol_field 4 state) ]]; then
-	echo "TEST FAILED: subvol 4 survived fsck (state '$(subvol_field 4 state)') - pending deletion reverted"
+    # The pending deletion must complete - subvol 4 a deleted tombstone, not
+    # revived. Any other state means the deletion was reverted.
+    local STATE_V_DELETED=$((0x3c6b2d4c))
+    if [[ $(subvol_field 4 state) != $STATE_V_DELETED ]]; then
+	echo "TEST FAILED: subvol 4 not a deleted tombstone after fsck (state '$(subvol_field 4 state)') - pending deletion reverted"
 	exit 1
     fi
 
