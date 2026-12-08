@@ -373,17 +373,13 @@ test_subvol_delete()
 # it open - koverstreet/bcachefs-tools#1041, where a CSI driver's loop devices
 # and NFS exports did it.
 #
-# Deletion is deferred to one worker (wait_for_pagecache_and_delete_work),
-# which evicts the subvolume's inodes before deleting it. It waits,
-# uninterruptibly, for every one of them to be freed - so a holder that stays
-# attached pins it in D state indefinitely, with a c->writes ref. And since
-# it's a single work item, every subvolume deleted after that one queues
-# behind it: none of them are torn down, and their space is never freed.
+# Deletion used to wait, uninterruptibly, for every inode of the subvolume to
+# be freed - so a holder that stayed attached pinned the delete worker in D
+# state indefinitely, and every deletion after it queued behind.
 #
-# What's checked is that a held subvolume doesn't block the deletion of
-# another, and that it completes itself once the holder goes away. That
-# holds whatever the fix looks like - revoke with ESTALE, retrying busy
-# subvolumes later - as long as deletion stops blocking on the holder.
+# A subvolume being deleted is revoked: what its open files do gets ESTALE,
+# and deletion waits for none of them. So both subvolumes are deleted with
+# the loop device still attached, and its I/O fails.
 test_subvol_delete_loop_holder()
 {
     local loopdev=
@@ -405,21 +401,19 @@ test_subvol_delete_loop_holder()
     bcachefs subvolume delete /mnt/held
     bcachefs subvolume delete /mnt/unheld
 
-    # held stays unlinked while the loop device is attached; unheld must not
-    # wait for it:
-    if ! wait_nr_unlinked_subvols 1 30; then
-	echo "FAIL: deleting a subvolume with a held file blocked deleting another"
+    if ! wait_nr_unlinked_subvols 0 30; then
+	echo "FAIL: subvolume deletion waited on a held file"
+	return 1
+    fi
+
+    if dd if=$loopdev of=/dev/null bs=4k count=1 iflag=direct status=none 2>/dev/null; then
+	echo "FAIL: I/O through a deleted subvolume's file succeeded"
 	return 1
     fi
 
     losetup -d "$loopdev"
     loopdev=
     trap - RETURN
-
-    if ! wait_nr_unlinked_subvols 0 30; then
-	echo "FAIL: held subvolume not deleted after its holder went away"
-	return 1
-    fi
 
     umount /mnt
 
@@ -437,46 +431,41 @@ test_subvol_delete_loop_holder()
 # always EROFS. Nothing at mount looks for unlinked subvolumes, so their
 # space came back only with an explicit fsck.
 #
-# The loop device holds the delete worker off until the filesystem is down,
-# so both subvolumes are still unlinked on disk when it is.
+# subvol_delete_hold (CONFIG_BCACHEFS_DEBUG) keeps the delete work off them,
+# so both subvolumes are still unlinked on disk at unmount.
 test_subvol_unlinked_resumed_at_mount()
 {
-    local loopdev=
+    local hold=/sys/module/bcachefs/parameters/subvol_delete_hold
 
     set_watchdog 120
-    trap '[[ -n "$loopdev" ]] && losetup -d "$loopdev" || true' RETURN
 
     run_quiet "" bcachefs format -f ${ktest_scratch_dev[0]}
     mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
 
-    bcachefs subvolume create /mnt/held
-    truncate -s 64M /mnt/held/loop.img
-    loopdev=$(losetup --find --show /mnt/held/loop.img)
+    [[ -w $hold ]] || ktest_skip "$hold missing - needs CONFIG_BCACHEFS_DEBUG"
+    trap "echo 0 > $hold" RETURN
 
-    bcachefs subvolume create /mnt/unheld
-    dd if=/dev/urandom of=/mnt/unheld/data bs=1M count=16 status=none
+    bcachefs subvolume create /mnt/a
+    bcachefs subvolume create /mnt/b
+    dd if=/dev/urandom of=/mnt/b/data bs=1M count=16 status=none
 
-    bcachefs subvolume delete /mnt/held
-    bcachefs subvolume delete /mnt/unheld
-
-    xfs_io -x -c "shutdown -f" /mnt
-    losetup -d "$loopdev"
-    loopdev=
-    trap - RETURN
+    echo 1 > $hold
+    bcachefs subvolume delete /mnt/a
+    bcachefs subvolume delete /mnt/b
     umount /mnt
+    echo 0 > $hold
 
-    # Once deletion no longer waits for the holder, nothing is left unlinked
-    # here, and the rest of the test would pass without testing anything:
+    # Or the rest passes without testing anything:
     local nr=$(bcachefs list -b subvolumes ${ktest_scratch_dev[0]} | grep -cw unlinked || true)
-    if [[ $nr == 0 ]]; then
-	echo "FAIL: no subvolume left unlinked at shutdown - the test needs another way to leave one"
+    if [[ $nr != 2 ]]; then
+	echo "FAIL: $nr subvolumes left unlinked at unmount, expected 2"
 	return 1
     fi
 
     mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
 
     if ! wait_nr_unlinked_subvols 0 30; then
-	echo "FAIL: subvolumes left unlinked at shutdown not deleted by the next mount"
+	echo "FAIL: subvolumes left unlinked at unmount not deleted by the next mount"
 	return 1
     fi
 
@@ -520,8 +509,9 @@ test_subvol_delete_walker_after_mark()
     (
 	cd /mnt/held
 	read < $fifo
+	# ESTALE, once the subvolume's revoked
 	for i in $(seq 1 16); do
-	    stat f$i > /dev/null
+	    stat f$i > /dev/null 2>&1 || true
 	    stat nosuch$i > /dev/null 2>&1 || true
 	done
     ) &
