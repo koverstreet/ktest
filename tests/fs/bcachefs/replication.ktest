@@ -3022,13 +3022,16 @@ scrub_journal_btree_node_setup()
     [[ -n $scrub_seq ]] ||
 	ktest_skip "no flush entries after the replay start ($replay_start)"
 
-    # Nodes created in the window - what a dropped flush can lose. A pointer
-    # in the window can also be to an older node with a bset appended (its
-    # sectors_written updated): corrupting that node's start would destroy
-    # what was written before the window, which isn't what a dropped flush
-    # loses. Those have an overwrite entry with the same node seq; new nodes
-    # don't. Roots are btree_root entries, not keys: not scrubbed.
-    local nodes=$(bcachefs list_journal -s "$scrub_seq.." "${devs[@]}" | awk '
+    # Nodes created in the window - what a dropped flush can lose. It starts
+    # after scrub_seq's own entry: the scrub's ranges run (flush, next flush],
+    # so a node from that entry is in an older range, checked only if a newer
+    # one was bad. A pointer in the window can also be to an older node with
+    # a bset appended (its sectors_written updated): corrupting that node's
+    # start would destroy what was written before the window, which isn't
+    # what a dropped flush loses. Those have an overwrite entry with the same
+    # node seq; new nodes don't. Roots are btree_root entries, not keys: not
+    # scrubbed.
+    local nodes=$(bcachefs list_journal -s "$((scrub_seq + 1)).." "${devs[@]}" | awk '
 	/u64s [0-9]+ type/ {
 	    kind = ""
 	    if (/type btree_ptr_v2/)
