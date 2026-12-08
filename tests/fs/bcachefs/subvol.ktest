@@ -428,6 +428,65 @@ test_subvol_delete_loop_holder()
     bcachefs_test_end_checks ${ktest_scratch_dev[0]}
 }
 
+# A subvolume that's still unlinked when the filesystem goes down has to be
+# deleted by the next mount - koverstreet/bcachefs-tools#1210, where a week of
+# podman layers, 9768 subvolumes and 403G, survived two reboots.
+#
+# The list of subvolumes waiting for deletion is only in memory, and the
+# worker drops what's left of it on its first error - which at shutdown is
+# always EROFS. Nothing at mount looks for unlinked subvolumes, so their
+# space came back only with an explicit fsck.
+#
+# The loop device holds the delete worker off until the filesystem is down,
+# so both subvolumes are still unlinked on disk when it is.
+test_subvol_unlinked_resumed_at_mount()
+{
+    local loopdev=
+
+    set_watchdog 120
+    trap '[[ -n "$loopdev" ]] && losetup -d "$loopdev" || true' RETURN
+
+    run_quiet "" bcachefs format -f ${ktest_scratch_dev[0]}
+    mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
+
+    bcachefs subvolume create /mnt/held
+    truncate -s 64M /mnt/held/loop.img
+    loopdev=$(losetup --find --show /mnt/held/loop.img)
+
+    bcachefs subvolume create /mnt/unheld
+    dd if=/dev/urandom of=/mnt/unheld/data bs=1M count=16 status=none
+
+    bcachefs subvolume delete /mnt/held
+    bcachefs subvolume delete /mnt/unheld
+
+    xfs_io -x -c "shutdown -f" /mnt
+    losetup -d "$loopdev"
+    loopdev=
+    trap - RETURN
+    umount /mnt
+
+    # Once deletion no longer waits for the holder, nothing is left unlinked
+    # here, and the rest of the test would pass without testing anything:
+    local nr=$(bcachefs list -b subvolumes ${ktest_scratch_dev[0]} | grep -cw unlinked || true)
+    if [[ $nr == 0 ]]; then
+	echo "FAIL: no subvolume left unlinked at shutdown - the test needs another way to leave one"
+	return 1
+    fi
+
+    mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
+
+    if ! wait_nr_unlinked_subvols 0 30; then
+	echo "FAIL: subvolumes left unlinked at shutdown not deleted by the next mount"
+	return 1
+    fi
+
+    umount /mnt
+
+    bcachefs fsck -n ${ktest_scratch_dev[0]}
+
+    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+}
+
 test_subvol_create_delete()
 {
     bcachefs_antagonist
