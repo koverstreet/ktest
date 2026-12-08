@@ -487,6 +487,66 @@ test_subvol_unlinked_resumed_at_mount()
     bcachefs_test_end_checks ${ktest_scratch_dev[0]}
 }
 
+# A lookup in a subvolume being deleted, after the delete worker has marked
+# its inodes - koverstreet/bcachefs-tools#1210, where updatedb was walking a
+# snapshot when it was deleted: the worker stayed in D state for 31 hours
+# after updatedb was killed, until drop_caches.
+#
+# The worker marks the subvolume's inodes don't-cache once, then waits for
+# all of them to be freed. An inode looked up after that isn't marked: once
+# its user is gone it sits unused in the inode cache - its dentry pinning the
+# subvolume root's - until memory reclaim gets to it, with the worker waiting
+# on it and every later deletion queued behind.
+#
+# The walker's working directory holds the subvolume root while the worker
+# marks; its lookups come after.
+test_subvol_delete_walker_after_mark()
+{
+    local fifo=$(mktemp -u)
+
+    set_watchdog 120
+
+    run_quiet "" bcachefs format -f ${ktest_scratch_dev[0]}
+    mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
+
+    bcachefs subvolume create /mnt/held
+    for i in $(seq 1 16); do
+	echo $i > /mnt/held/f$i
+    done
+
+    mkfifo $fifo
+    (
+	cd /mnt/held
+	read < $fifo
+	for i in $(seq 1 16); do
+	    stat f$i > /dev/null
+	done
+    ) &
+    local walker=$!
+
+    bcachefs subvolume delete /mnt/held
+
+    # Time for the worker's marking pass; then it waits on the walker's cwd
+    sleep 2
+    echo > $fifo
+    wait $walker
+    rm $fifo
+
+    if ! wait_nr_unlinked_subvols 0 30; then
+	echo "FAIL: subvolume deletion still waiting after its last user exited"
+	echo 2 > /proc/sys/vm/drop_caches
+	wait_nr_unlinked_subvols 0 10 &&
+	    echo "deleted after drop_caches: the wait was on unused cached inodes"
+	return 1
+    fi
+
+    umount /mnt
+
+    bcachefs fsck -n ${ktest_scratch_dev[0]}
+
+    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+}
+
 test_subvol_create_delete()
 {
     bcachefs_antagonist
