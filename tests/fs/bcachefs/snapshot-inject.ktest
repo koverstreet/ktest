@@ -245,6 +245,10 @@ subvol_field()
     kvdb -c "get subvolumes 0:$1:0 $2"
 }
 
+# subvol_field's state, as kvdb prints it, for a deleted subvolume - a
+# tombstone, kept so its ID is never reused (snapshots/format.h)
+STATE_V_DELETED=$((0x3c6b2d4c))
+
 # The snapshot node a subvolume points at
 subvol_snapshot()
 {
@@ -2019,15 +2023,19 @@ test_interrupted_collapse_replaced_file_churn_userspace()
 # still names the deleted subvolume, and nothing deletes that key: the
 # interior node has two live children, so the sweep leaves it alone.
 #
-# check_inode then takes the stale bi_subvol for damage. The subvolume is
-# gone and the interior node's backref was cleared when it stopped being a
-# leaf (bch2_snapshot_node_create), so inode_bi_subvol_missing strips
-# bi_subvol and bi_parent_subvol, and the version is now a plain directory
-# at an interior snapshot with no dirent naming it there. check_inodes
-# clears its backpointer (its dirent was in the root subvolume's tree),
-# check_unreachable_inodes reattaches it - into lost+found resolved at
-# that interior snapshot, which lives inside the inode itself, the root of
-# every snapshot in the family ("loop at" in the reported path).
+# That version is history, not damage, and fsck leaves it alone now
+# (bcachefs-tools fd721dc02a40: bi_subvol is checked only at leaves). It
+# used to take the stale bi_subvol for damage: inode_bi_subvol_missing
+# stripped bi_subvol and bi_parent_subvol, and the version was a plain
+# directory at an interior snapshot with no dirent naming it there.
+# Filesystems that fsck ran on are still out there, so the tests make that
+# strip themselves, and the rest is fsck's own doing.
+#
+# check_inodes clears its backpointer (its dirent was in the root
+# subvolume's tree), check_unreachable_inodes reattaches it - into
+# lost+found resolved at that interior snapshot, which lives inside the
+# inode itself, the root of every snapshot in the family ("loop at" in the
+# reported path).
 #
 # The reattach's child fixup then whiteouts that dirent in the snapshot
 # roots' leaves (they have their real backpointers), so this converges -
@@ -2037,7 +2045,8 @@ test_interrupted_collapse_replaced_file_churn_userspace()
 ROOT_INUM=
 
 # orig (subvol 2, root ROOT_INUM) snapshotted to snap-a (3) and snap-b (4),
-# then deleted; unmounted with the stale root version checked to be there.
+# then deleted; unmounted with the stale root version checked to be there,
+# and stripped as fsck used to.
 build_deleted_original()
 {
     run_quiet "" bcachefs format -f ${ktest_scratch_dev[0]}
@@ -2064,17 +2073,18 @@ build_deleted_original()
 	sed -n 's/.*bi_subvol=\([0-9]*\).*/\1/p' | head -1)
     echo "root inum $ROOT_INUM, interior node $interior, stale bi_subvol $stale"
 
-    # The deletion has to have completed and the stale version has to be
-    # there, or fsck runs against a healthy tree and tests nothing. get
-    # prints the deleted slot too, so match the type:
-    if kvdb -c "get subvolumes 0:2:0" | grep "type subvolume" > /dev/null; then
-	echo "TEST FAILED: subvolume 2 still exists - deletion didn't complete"
+    # The deletion has to have completed - subvolume 2 a tombstone - and the
+    # stale version has to be there, or there's nothing to strip:
+    if [[ $(subvol_field 2 state) != $STATE_V_DELETED ]]; then
+	echo "TEST FAILED: subvolume 2 not a deleted tombstone (state '$(subvol_field 2 state)') - deletion didn't complete"
 	exit 1
     fi
     if [[ $stale != 2 ]]; then
 	echo "TEST FAILED: root version at $interior doesn't name subvolume 2"
 	exit 1
     fi
+
+    kvdb_rw -c "update inodes 0:$ROOT_INUM:$interior bi_subvol=0 bi_parent_subvol=0"
 
     skip_snaps=""
     skip_paths=""
@@ -2220,7 +2230,6 @@ test_fsck_inflight_deletion()
     # kvdb get prints raw state values (name rendering not yet wired);
     # codewords from snapshots/format.h:
     local STATE_S_WILL_DELETE=$((0x3316a8d2))
-    local STATE_V_DELETED=$((0x3c6b2d4c))
 
     # Confirm the real pipeline left the in-flight state (the deletion work
     # is async - umount must have flushed it, or we're testing nothing):
@@ -3264,7 +3273,6 @@ test_state_zeroed_pending_deletion()
 
     # The pending deletion must complete - subvol 4 a deleted tombstone, not
     # revived. Any other state means the deletion was reverted.
-    local STATE_V_DELETED=$((0x3c6b2d4c))
     if [[ $(subvol_field 4 state) != $STATE_V_DELETED ]]; then
 	echo "TEST FAILED: subvol 4 not a deleted tombstone after fsck (state '$(subvol_field 4 state)') - pending deletion reverted"
 	exit 1
