@@ -1618,6 +1618,13 @@ test_ec_bucket_mismatch()
 # other bug and shouldn't be reported as this one. And a run where the cap
 # never binds at all proves nothing whatsoever, so it fails loudly rather than
 # passing green.
+#
+# The fix: a stripe still being written - a write point pointing at it - isn't
+# held to the limit; only a stripe in flight is, and that finishes on its own.
+# They're reported apart ("stripes being written"), so "the cap binds" here is
+# the two together reaching it, where this used to wedge. What gets there is
+# each round's write point: the next round writes through another, and the
+# last one's stripe stays filling, its bucket part written - 4M a round.
 test_ec_stripe_buf_limit()
 {
     set_watchdog 900
@@ -1639,6 +1646,15 @@ test_ec_stripe_buf_limit()
 	false
     fi
 
+    # "<in use>/<limit>", in bytes: in use counting stripes being written
+    stripe_buf_mem()
+    {
+	local u=$(awk '/^stripe buf memory:/ {print $4}' "$new_stripes" 2>/dev/null)
+	local b=$(awk '/^stripes being written:/ {print $4}' "$new_stripes" 2>/dev/null)
+	[[ $u = */* && -n $b ]] || return 0
+	echo "$(( $(numfmt --from=iec ${u%/*}) + $(numfmt --from=iec $b) ))/$(numfmt --from=iec ${u#*/})"
+    }
+
     dd if=/dev/urandom of=/mnt/fiotest bs=16M count=64 oflag=direct
     sync
 
@@ -1659,10 +1675,8 @@ test_ec_stripe_buf_limit()
     local async=$(echo /sys/kernel/debug/bcachefs/*/async_objs/write_op)
     (
 	while :; do
-	    local u=$(awk '/stripe buf memory/ {print $4}' "$new_stripes" 2>/dev/null)
-	    if [[ $u = */* ]] &&
-	       (( $(numfmt --from=iec ${u%/*}) * 100 >=
-		  $(numfmt --from=iec ${u#*/}) * 90 )); then
+	    local u=$(stripe_buf_mem)
+	    if [[ $u = */* ]] && (( ${u%/*} * 100 >= ${u#*/} * 90 )); then
 		echo "=== stripe buf memory pinned at $u - capturing ==="
 		echo "--- new_stripes ---";	cat "$new_stripes"	2>&1 || true
 		echo "--- open_buckets ---";	cat /sys/fs/bcachefs/*/internal/open_buckets 2>&1 || true
@@ -1675,11 +1689,11 @@ test_ec_stripe_buf_limit()
     ) &
     local watcher=$!
 
-    # "pinned" is at-or-above the cap, not equal to it: the limit is only tested
-    # on entry and the second buffer of each pair is charged unconditionally, so
-    # the wedged value overshoots.
+    # "pinned" is at-or-above the cap, not equal to it: stripes being written
+    # aren't held to it, so the sum goes past it. At 4M a round it gets there
+    # around round 20.
     local pinned=0 stalled=0 prev=0 i
-    for i in $(seq 1 20); do
+    for i in $(seq 1 25); do
 	run_fio_base				\
 	    --name=randwrite			\
 	    --stonewall				\
@@ -1690,14 +1704,14 @@ test_ec_stripe_buf_limit()
 
 	truncate --size=$(($(stat -c '%s' /mnt/fiotest) - 16777216)) /mnt/fiotest
 
-	local used=$(awk '/stripe buf memory/ {print $4}' "$new_stripes")
+	local used=$(stripe_buf_mem)
 	local now=$(awk '/since mount/ {print $3}' "$creates")
 
 	echo "round $i: stripe buf memory $used, stripe_create $now"
+	grep -E '^(stripe buf memory|stripes being written):' "$new_stripes" || true
 
 	[[ $used = */* ]] || continue
-	if (( $(numfmt --from=iec ${used%/*}) * 100 >=
-	      $(numfmt --from=iec ${used#*/}) * 90 )); then
+	if (( ${used%/*} * 100 >= ${used#*/} * 90 )); then
 	    pinned=1
 	    if (( now == prev )); then
 		stalled=$((stalled + 1))
