@@ -226,12 +226,21 @@ fetch_source() {
 ensure_build_repo() {
     local release=$1 variant=$2
     local dir="$BUILDS_DIR/$release-$variant"
-    [[ -d $dir/.git ]] && return 0
-    mkdir -p "$BUILDS_DIR"
-    log "init build repo $dir"
-    $DRY_RUN && return 0
-    git init --quiet "$dir"
-    printf '%s\n' "$SHARED_BARE/objects" > "$dir/.git/objects/info/alternates"
+    local alternates="$dir/.git/objects/info/alternates"
+
+    if [[ ! -d $dir/.git ]]; then
+	mkdir -p "$BUILDS_DIR"
+	log "init build repo $dir"
+	$DRY_RUN && return 0
+	git init --quiet "$dir"
+    fi
+
+    # A repo made before the shared bare borrows from a per-source clone,
+    # which isn't bound into the build container
+    if [[ $(cat "$alternates" 2>/dev/null) != "$SHARED_BARE/objects" ]]; then
+	log "$dir: alternates to $SHARED_BARE"
+	$DRY_RUN || printf '%s\n' "$SHARED_BARE/objects" > "$alternates"
+    fi
 }
 
 already_have() {
