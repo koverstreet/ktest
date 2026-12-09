@@ -2711,15 +2711,16 @@ test_ec_pending_after_device_add()
     bcachefs_test_end_checks --ratio=8 ${ktest_scratch_dev[0]}
 }
 
-# Erasure coded data in stripes with $1 parity blocks, from fs usage's
-# "Erasure coded (data+parity)" rows: "3+1:", "4+2:", ...
-ec_data_at_parity()
+# Erasure coded data in stripes whose data blocks d and parity blocks p make
+# awk condition $1 true, from fs usage's "Erasure coded (data+parity)" rows:
+# "3+1:", "4+2:", ...
+ec_data_where()
 {
     bcachefs fs usage -f replicas /mnt |
-	awk -v p="$1" '/^Erasure coded/			{ on = 1; next }
-		       on && /^$/				{ exit }
-		       on && split($1, a, /[+:]/) == 3 && a[2] == p	{ n += $2 }
-		       END					{ print n + 0 }'
+	awk '/^Erasure coded/		{ on = 1; next }
+	     on && /^$/			{ exit }
+	     on && split($1, a, /[+:]/) == 3 { d = a[1]; p = a[2]; if ('"$1"') n += $2 }
+	     END			{ print n + 0 }'
 }
 
 # User data in replicas entries below durability $1, from fs usage's rows:
@@ -2759,7 +2760,7 @@ test_ec_raise_parity()
     local sum=$(md5sum < /mnt/f)
 
     bcachefs fs usage -f replicas /mnt
-    if [[ $(ec_data_at_parity 1) == 0 ]]; then
+    if [[ $(ec_data_where 'p == 1') == 0 ]]; then
 	echo "NOT ARMED: no data in 1-parity stripes before raising"
 	echo "data_replicas - this run tests nothing"
 	return 1
@@ -2774,7 +2775,8 @@ test_ec_raise_parity()
     bcachefs fs usage -f replicas /mnt
 
     local ret=0
-    local old=$(ec_data_at_parity 1) low=$(user_below_durability 3) pending=$(ec_reconcile_work pending)
+    local old=$(ec_data_where 'p == 1') narrow=$(ec_data_where 'd < 2')
+    local low=$(user_below_durability 3) pending=$(ec_reconcile_work pending)
     if [[ $old != 0 ]]; then
 	echo "ERROR: $old of data still in 1-parity stripes after raising"
 	echo "data_replicas to 3"
@@ -2787,6 +2789,12 @@ test_ec_raise_parity()
     fi
     if [[ $pending != 0 ]]; then
 	echo "ERROR: $pending of reconcile work left pending"
+	ret=1
+    fi
+    # Every 3+1 stripe was full: one left with a single data block to rebuild
+    # had its blocks emptied under its raise - its extents moved one at a time
+    if [[ $narrow != 0 ]]; then
+	echo "ERROR: $narrow of data in stripes of one data block"
 	ret=1
     fi
 
