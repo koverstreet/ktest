@@ -2766,7 +2766,9 @@ test_ec_raise_parity()
     fi
 
     bcachefs set-fs-option --data_replicas=3 /mnt
-    timeout 120 bcachefs reconcile wait /mnt || true
+    # Not erasure_code: data written into a stripe still being made waits
+    # on it, and a stripe idle write points hold open isn't finished
+    timeout 120 bcachefs reconcile wait -t replicas,high_priority,stripes /mnt || true
 
     bcachefs reconcile status /mnt
     bcachefs fs usage -f replicas /mnt
