@@ -54,7 +54,8 @@ case $ktest_arch in
 	require-kernel-append console=hvc0
 	;;
     aarch64)
-	require-kernel-config CPU_LITTLE_ENDIAN
+	# not CPU_LITTLE_ENDIAN: 7.4 dropped arm64 big-endian, and both symbols
+	require-kernel-config CPU_BIG_ENDIAN=n
 	require-kernel-config PCI_HOST_GENERIC
 	require-kernel-config RTC_DRV_PL031
 	# shpchp: the hotpluggable disk slots. The scratch disks sit behind a
