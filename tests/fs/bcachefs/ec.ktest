@@ -3,6 +3,7 @@
 . $(dirname $(readlink -e "${BASH_SOURCE[0]}"))/bcachefs-test-libs.sh
 
 require-kernel-config BCACHEFS_ERASURE_CODING
+require-git http://evilpiepirate.org/git/xfstests.git xfstests
 
 config-scratch-devs 4G
 config-scratch-devs 4G
@@ -1753,6 +1754,9 @@ test_ec_crash_recovery()
     set_watchdog 600
 
     local loops=$((($ktest_priority + 1) * 20))
+    local xfstests="$ktest_deps_dir/xfstests"
+
+    run_quiet "building xfstests" make -j $ktest_cpus -C "$xfstests"
 
     run_quiet "" bcachefs format -f		\
 	--erasure_code				\
@@ -1780,7 +1784,7 @@ test_ec_crash_recovery()
 	    --bsrange=4k-8k			\
 	    --runtime=2 || true
 
-	$ktest_dir/tests/fs/xfstests/src/godown -f /mnt
+	"$xfstests/src/godown" -f /mnt
 
 	umount /mnt
     done
