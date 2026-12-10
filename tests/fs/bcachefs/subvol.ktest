@@ -439,10 +439,11 @@ test_subvol_unlinked_resumed_at_mount()
 
     set_watchdog 120
 
+    # before mounting: a skip leaves the filesystem mounted for the next test
+    [[ -w $hold ]] || ktest_skip "$hold missing - needs CONFIG_BCACHEFS_DEBUG"
+
     run_quiet "" bcachefs format -f ${ktest_scratch_dev[0]}
     mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
-
-    [[ -w $hold ]] || ktest_skip "$hold missing - needs CONFIG_BCACHEFS_DEBUG"
     trap "echo 0 > $hold" RETURN
 
     bcachefs subvolume create /mnt/a
