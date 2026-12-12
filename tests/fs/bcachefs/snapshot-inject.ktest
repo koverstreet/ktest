@@ -2664,6 +2664,84 @@ test_deleted_chain_owns_data()
     check_fsck repair
 }
 
+# A subvolume deleted by a kernel from before deletion refused a node with
+# data accounted to it, whose sweep missed some keys: the subvolume key, the
+# tree key - its node was the tree's only one - and the root inode are gone,
+# the node a tombstone, and a file's inode and extents are still there.
+#
+# check_snapshots undeletes the node, since the accounting says it owns data,
+# and gives it a new tree: a live leaf with no subvolume, no root inode and no
+# master to rebuild one around. Field report 2026-12-12 (beviu), 1.40.0 not
+# mounting:
+#
+#   snapshot 4294967289 has no subvolume, no root inode, and its tree no
+#   master: can't rebuild a subvolume for it
+#
+# The subvolume is rebuilt around a new, empty root; the file is reattached
+# under it, and the subvolume in the root's lost+found.
+test_deleted_subvol_stranded_keys()
+{
+    run_quiet "" bcachefs format -f ${ktest_scratch_dev[0]}
+    mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
+    bcachefs subvolume create /mnt/sv
+    dd if=/dev/urandom of=/mnt/sv/f bs=64k count=1 oflag=direct status=none
+    cp /mnt/sv/f /tmp/stranded-orig
+    umount /mnt
+
+    local sv=$(all_subvol_ids | grep -vx 1)
+    local snap=$(subvol_field $sv snapshot)
+    local tree=$(snap_field $snap tree)
+    local root=$(subvol_field $sv inode)
+
+    if [[ $(snap_field $snap parent) != 0 || $(snap_field $snap children) != "0 0" ]]; then
+	echo "TEST BROKEN: expected subvol $sv's snapshot $snap to be a tree of its own"
+	kvdb -c 'list snapshots'
+	exit 1
+    fi
+
+    kvdb_rw -c "set dirents $(dirent_pos sv) deleted" \
+	    -c "set dirents $(dirent_pos f) deleted" \
+	    -c "set inodes 0:$root:$snap deleted" \
+	    -c "set subvolumes 0:$sv:0 deleted" \
+	    -c "set snapshot_trees 0:$tree:0 deleted" \
+	    -c "update snapshots 0:$snap:0 state=deleted subvol=0 depth=0"
+
+    local SNAPSHOT_STATE_deleted=$((0x7cd4a225))
+    if [[ $(snap_field $snap state) != $SNAPSHOT_STATE_deleted ]]; then
+	echo "TEST BROKEN: injection did not take on $snap (state $(snap_field $snap state))"
+	exit 1
+    fi
+
+    local rc1=0 rc2=0
+    bcachefs fsck -y ${ktest_scratch_dev[0]} || rc1=$?
+    echo "first fsck -y exited $rc1"
+    if (( rc1 == 0 )); then
+	echo "TEST FAILED: fsck missed injected corruption"
+	exit 1
+    fi
+
+    bcachefs fsck -n ${ktest_scratch_dev[0]} || rc2=$?
+    echo "second fsck -n exited $rc2"
+    if (( rc2 != 0 )); then
+	echo "TEST FAILED: errors remain after fsck -y"
+	exit 1
+    fi
+
+    mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
+    find /mnt/lost+found
+    local found=$(find /mnt/lost+found -type f -exec cmp -s {} /tmp/stranded-orig \; -print)
+    umount /mnt
+
+    if [[ -z $found ]]; then
+	echo "TEST FAILED: the stranded file isn't in lost+found"
+	exit 1
+    fi
+    echo "recovered as $found"
+
+    ktest_expect_sb_errors="snapshot_deleted_but_has_data|snapshot_to_bad_snapshot_tree|subvol_missing"
+    check_sb_errors
+}
+
 # expect=repair (FAILING until the R6 scan + revive lands): the subvol
 # key (subvol 4) still points at the victim - it IS the corroborating
 # record the node's own cleared backref can't provide. Scan subvolumes
