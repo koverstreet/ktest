@@ -411,6 +411,13 @@ check_fsck()
     bcachefs fsck -y ${ktest_scratch_dev[0]} || rc1=$?
     echo "first fsck -y exited $rc1"
 
+    # 64: fsck reran itself and the rerun had more to fix - and fixed it, so
+    # the fsck -n below can't see it
+    if [[ $expect == repair ]] && (( rc1 & 64 )); then
+	echo "TEST FAILED: fsck -y's repair didn't converge"
+	exit 1
+    fi
+
     if (( rc1 == 0 )); then
 	echo "TEST FAILED: fsck missed injected corruption"
 	exit 1
@@ -2200,6 +2207,53 @@ test_deleted_original_after_snapshots_repointed()
 
     assert_output_lacks ": $ROOT_INUM ->" kvdb -c 'list dirents'
     assert_root_version_gone
+}
+
+# ── a reattach isn't visible where the inode was deleted ─────────────────
+#
+# check_unreachable_inodes reattaches an inode at its oldest version that
+# needs it. At an interior snapshot, the lost+found dirent it makes is
+# visible in every snapshot below - including one the inode was deleted in,
+# where it names nothing. reattach_inode() hid it from descendant versions
+# that are attached, but not from snapshots holding a whiteout, and the next
+# fsck found it (dirent_to_overwritten_inode: eleven of them in
+# bcachefs-tools issue #1109).
+#
+# sv's file, snapshotted to snap-a and deleted there; its dirent, at the
+# node that became interior, deleted underneath it.
+test_reattach_hidden_where_deleted()
+{
+    run_quiet "" bcachefs format -f ${ktest_scratch_dev[0]}
+    mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
+
+    bcachefs subvolume create /mnt/sv
+    echo keep > /mnt/sv/keep
+    echo victim-data > /mnt/sv/victim
+    local inum=$(stat -c %i /mnt/sv/victim)
+    bcachefs subvolume snapshot /mnt/sv /mnt/snap-a
+    rm /mnt/snap-a/victim
+
+    capture_state $MANIFEST
+    umount /mnt
+
+    local interior=$(snap_field $(subvol_snapshot 2) parent)
+    local pos=$(dirent_pos victim)
+    if [[ $pos != *:$interior ]]; then
+	echo "TEST FAILED: victim's dirent not at the interior node $interior ('$pos')"
+	exit 1
+    fi
+    kvdb_rw -c "set dirents $pos deleted"
+
+    skip_snaps=""
+    skip_paths="./sv/victim ./sv/lost+found ./snap-a/lost+found"
+    ktest_expect_sb_errors="inode_points_to_missing_dirent|inode_unreachable"
+
+    check_fsck repair
+
+    mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
+    [[ $(cat /mnt/sv/lost+found/$inum) == victim-data ]]
+    [[ ! -e /mnt/snap-a/lost+found/$inum ]]
+    umount /mnt
 }
 
 # creation_parent: genealogy metadata, but live - deletion reparents
