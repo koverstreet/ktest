@@ -2168,25 +2168,27 @@ test_deleted_original_after_snapshots()
 # check_dirents, resolving it in the root's own tree, pointed it back at the
 # lost+found dirent and retyped that DT_SUBVOL. Now check_inodes marks the
 # stale version as a subvolume root again (inode_snapshot_subvol_root_mismatch)
-# and clears the roots' backpointers, check_dirents restores each root's real
-# name (inode_dir_missing_backpointer) and, seeing two, removes the lost+found
-# one (inode_dir_multiple_links), clearing the stale version's backpointer to
-# it.
-test_deleted_original_after_snapshots_repointed()
+# and clears the roots' backpointers; check_dirents restores each root's real
+# name (inode_dir_missing_backpointer) and removes the reattach dirent, which
+# points at a subvolume root by inode number (dirent_to_subvol_root_by_inum).
+
+REATTACH_POS=
+
+build_repointed()
 {
     build_deleted_original lostfound
 
     local interior=$(snap_field $(subvol_snapshot 3) parent)
-    local pos=$(dirent_pos $ROOT_INUM)
-    if [[ $pos != *:*:$interior ]]; then
-	echo "TEST FAILED: no dirent $ROOT_INUM at the interior node $interior ('$pos')"
+    REATTACH_POS=$(dirent_pos $ROOT_INUM)
+    if [[ $REATTACH_POS != *:*:$interior ]]; then
+	echo "TEST FAILED: no dirent $ROOT_INUM at the interior node $interior ('$REATTACH_POS')"
 	exit 1
     fi
-    local lostfound=${pos%%:*}
-    local rest=${pos#*:}
+    local lostfound=${REATTACH_POS%%:*}
+    local rest=${REATTACH_POS#*:}
     local off=${rest%%:*}
 
-    kvdb_rw -c "update dirents $pos d_inum=$ROOT_INUM d_type=4" \
+    kvdb_rw -c "update dirents $REATTACH_POS d_inum=$ROOT_INUM d_type=4" \
 	    -c "set inodes 0:$REATTACH_FILE:$interior deleted" \
 	    -c "update inodes 0:$ROOT_INUM:$interior bi_dir=$lostfound bi_dir_offset=$off"
 
@@ -2198,14 +2200,72 @@ test_deleted_original_after_snapshots_repointed()
     echo "=== post-surgery:"
     dump_root_versions
     assert_output_lacks "type whiteout $lostfound:$off:" kvdb -c 'list dirents'
+}
 
-    ktest_expect_sb_errors="inode_snapshot_subvol_root_mismatch|inode_points_to_missing_dirent|inode_dir_missing_backpointer|inode_dir_multiple_links"
+test_deleted_original_after_snapshots_repointed()
+{
+    build_repointed
+
+    ktest_expect_sb_errors="inode_snapshot_subvol_root_mismatch|dirent_to_subvol_root_by_inum|inode_points_to_missing_dirent|inode_dir_missing_backpointer|inode_dir_wrong_nlink"
 
     check_fsck repair
 
     dump_root_versions
 
     assert_output_lacks ": $ROOT_INUM ->" kvdb -c 'list dirents'
+    assert_root_version_gone
+}
+
+# ── and with nothing pointing back at the reattach dirent ────────────────
+#
+# As repeated fsck runs left the reporter's: check_inodes cleared the stale
+# version's backpointer (inode_points_to_missing_dirent), so only the dirent
+# says it was reattached. check_dirents removes it all the same - it points at
+# a subvolume root by inode number - instead of retyping it to DT_SUBVOL.
+test_deleted_original_reattach_unpointed()
+{
+    build_repointed
+
+    local interior=$(snap_field $(subvol_snapshot 3) parent)
+    kvdb_rw -c "update inodes 0:$ROOT_INUM:$interior bi_dir=0 bi_dir_offset=0"
+
+    ktest_expect_sb_errors="inode_snapshot_subvol_root_mismatch|dirent_to_subvol_root_by_inum|inode_points_to_missing_dirent|inode_dir_missing_backpointer|inode_dir_wrong_nlink"
+
+    check_fsck repair
+
+    dump_root_versions
+
+    assert_output_lacks ": $ROOT_INUM ->" kvdb -c 'list dirents'
+    assert_root_version_gone
+}
+
+# ── and as the first version of this repair left it ──────────────────────
+#
+# It marked the stale version BCACHEFS_GONE_SUBVOL but left the reattach
+# dirent, and check_dirents "fixed" that dirent's d_type from the version it
+# names - into a DT_SUBVOL dirent naming subvolume BCACHEFS_GONE_SUBVOL,
+# parent 0 (bcachefs-tools #1109, on the reporter's filesystem). Its parent
+# was checked first, and with no subvolume to move it to, repairing it was
+# unimplemented. A dirent to a missing subvolume goes, whatever its parent
+# (dirent_to_missing_subvol).
+test_deleted_original_gone_dirent()
+{
+    build_repointed
+
+    local interior=$(snap_field $(subvol_snapshot 3) parent)
+    kvdb_rw -c "update inodes 0:$ROOT_INUM:$interior bi_subvol=4294967295" \
+	    -c "update dirents $REATTACH_POS d_type=16 d_child_subvol=4294967295 d_parent_subvol=0"
+
+    echo "=== as the first repair left it:"
+    dump_root_versions
+
+    ktest_expect_sb_errors="dirent_to_missing_subvol|inode_points_to_missing_dirent|inode_dir_missing_backpointer|inode_dir_wrong_nlink"
+
+    check_fsck repair
+
+    dump_root_versions
+
+    assert_output_lacks "-> 4294967295 type subvol" kvdb -c 'list dirents'
     assert_root_version_gone
 }
 
