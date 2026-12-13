@@ -2031,16 +2031,27 @@ test_interrupted_collapse_replaced_file_churn_userspace()
 # Filesystems that fsck ran on are still out there, so the tests make that
 # strip themselves, and the rest is fsck's own doing.
 #
-# check_inodes clears its backpointer (its dirent was in the root
-# subvolume's tree), check_unreachable_inodes reattaches it - into
-# lost+found resolved at that interior snapshot, which lives inside the
-# inode itself, the root of every snapshot in the family ("loop at" in the
-# reported path).
-#
-# The reattach's child fixup then whiteouts that dirent in the snapshot
-# roots' leaves (they have their real backpointers), so this converges -
-# into a filesystem whose every snapshot carries a lost+found naming the
-# tree's own root.
+# Stripped, it read as an ordinary directory: check_unreachable_inodes
+# reattached it into lost+found resolved at that interior snapshot, which
+# lives inside the inode itself, the root of every snapshot in the family
+# ("loop at" in the reported path), and check_directory_structure then
+# failed on the loop. Now check_inodes holds the versions of an inum to
+# agree on being a subvolume root: the stripped version is marked as one
+# whose subvolume is gone (inode_snapshot_subvol_root_mismatch,
+# bi_subvol = BCACHEFS_GONE_SUBVOL), and is history again.
+
+# The stripped root version, repaired: bi_subvol = BCACHEFS_GONE_SUBVOL.
+assert_root_version_gone()
+{
+    local interior=$(snap_field $(subvol_snapshot 3) parent)
+    local v=$(kvdb -c "get inodes 0:$ROOT_INUM:$interior" |
+	sed -n 's/.*bi_subvol=\([0-9]*\).*/\1/p' | head -1)
+
+    if [[ $v != 4294967295 ]]; then
+	echo "TEST FAILED: root version at $interior has bi_subvol '$v', not BCACHEFS_GONE_SUBVOL"
+	exit 1
+    fi
+}
 
 ROOT_INUM=
 REATTACH_FILE=
@@ -2116,10 +2127,10 @@ test_deleted_original_after_snapshots()
 {
     build_deleted_original
 
-    # The stale version's backpointer names the original's dirent, which is
-    # gone: cleared, and that's all - it's history, not to be reattached.
+    # Marked as a subvolume root again; its backpointer named the original's
+    # dirent, gone with it, and is cleared as an old version of a root's is.
     # inode_unreachable here would be the self-reattach.
-    ktest_expect_sb_errors="inode_points_to_missing_dirent"
+    ktest_expect_sb_errors="inode_snapshot_subvol_root_mismatch"
 
     check_fsck repair
 
@@ -2127,6 +2138,7 @@ test_deleted_original_after_snapshots()
 
     # The family root must not end up inside its own lost+found:
     assert_output_lacks ": $ROOT_INUM ->" kvdb -c 'list dirents'
+    assert_root_version_gone
 }
 
 # ── and with the snapshot roots pointed at the reattach dirent ───────────
@@ -2147,10 +2159,12 @@ test_deleted_original_after_snapshots()
 # From there fsck used to alternate and never converge: check_inodes cleared
 # a root's backpointer, which it resolves in the parent subvolume, and
 # check_dirents, resolving it in the root's own tree, pointed it back at the
-# lost+found dirent and retyped that DT_SUBVOL. Now check_inodes clears it,
-# check_dirents restores each root's real name (inode_dir_missing_backpointer)
-# and, seeing two, removes the lost+found one (inode_dir_multiple_links),
-# clearing the stale version's backpointer to it.
+# lost+found dirent and retyped that DT_SUBVOL. Now check_inodes marks the
+# stale version as a subvolume root again (inode_snapshot_subvol_root_mismatch)
+# and clears the roots' backpointers, check_dirents restores each root's real
+# name (inode_dir_missing_backpointer) and, seeing two, removes the lost+found
+# one (inode_dir_multiple_links), clearing the stale version's backpointer to
+# it.
 test_deleted_original_after_snapshots_repointed()
 {
     build_deleted_original lostfound
@@ -2178,11 +2192,14 @@ test_deleted_original_after_snapshots_repointed()
     dump_root_versions
     assert_output_lacks "type whiteout $lostfound:$off:" kvdb -c 'list dirents'
 
-    ktest_expect_sb_errors="inode_points_to_missing_dirent|inode_dir_missing_backpointer|inode_dir_multiple_links"
+    ktest_expect_sb_errors="inode_snapshot_subvol_root_mismatch|inode_points_to_missing_dirent|inode_dir_missing_backpointer|inode_dir_multiple_links"
 
     check_fsck repair
 
     dump_root_versions
+
+    assert_output_lacks ": $ROOT_INUM ->" kvdb -c 'list dirents'
+    assert_root_version_gone
 }
 
 # creation_parent: genealogy metadata, but live - deletion reparents
