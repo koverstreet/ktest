@@ -1585,6 +1585,65 @@ test_sb_in_user_bucket_repair()
     umount /mnt
 }
 
+# https://github.com/koverstreet/bcachefs-tools/pull/1263
+# A crash can lose an in-flight journal write while later noflush writes
+# survive. The backwards walk from the head must still find the last flush
+# on the far side of the hole.
+test_journal_read_hole()
+{
+    set_watchdog 120
+
+    local dev=${ktest_scratch_dev[0]}
+    local headers=$ktest_tmp/journal_headers
+    local flush sector
+
+    # 128 journal buckets here, large enough to use the binary search.
+    run_quiet "" bcachefs format -f --bucket_size=256k --nodiscard "$dev"
+    mount -t bcachefs -o journal_flush_delay=60000 "$dev" /mnt
+    echo durable > /mnt/marker
+    sync
+
+    # Fill several journal buckets without another sync, then crash.
+    dd if=/dev/zero of=/mnt/data bs=4k count=4096 oflag=direct
+    echo 1 > /sys/fs/bcachefs/*/internal/trigger_emergency_read_only
+    umount /mnt
+
+    # -B includes the unflushed tail. Pick an odd journal bucket strictly
+    # between the last flush and the head: the binary search probes even
+    # indices first, so it finds the newer entries beyond the hole.
+    bcachefs list_journal -aBH "$dev" > "$headers"
+    read -r flush sector < <(awk '
+        /journal entry/ { seq = $NF }
+        /flush[[:space:]]+1$/ { flush = seq; hole = 0 }
+        # written at <name> <dev>:<journal bucket>:<offset> (sector N)
+        /written at/ && $(NF-1) == "(sector" {
+            split($(NF-2), p, ":")
+            if (seq > flush && !hole && p[2] % 2 && p[3] == 0) {
+                hole = p[2]
+                sector = $NF + 0
+            }
+        }
+        END {
+            if (flush && hole && p[2] > hole && sector > 0 && sector % 512 == 0)
+                print flush, sector
+        }
+    ' "$headers") || {
+        cat "$headers"
+        echo "No interior noflush bucket found"
+        return 1
+    }
+
+    echo "Last flush $flush, zeroing journal bucket at sector $sector"
+    dd if=/dev/zero of="$dev" bs=256k seek=$((sector / 512)) count=1 oflag=direct
+
+    # A normal mount must replay the synced marker without fsck.
+    mount -t bcachefs "$dev" /mnt
+    grep -qx durable /mnt/marker
+    umount /mnt
+
+    bcachefs_test_end_checks "$dev"
+}
+
 # A journal bucket that also holds user data: fsck gives the bucket to the data
 # and deletes it from the journal - in memory and in the superblock's journal
 # bucket list. Injected by freeing a user data bucket's alloc key and growing
