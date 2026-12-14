@@ -2269,6 +2269,59 @@ test_deleted_original_gone_dirent()
     assert_root_version_gone
 }
 
+# ── a no_keys node beside a live leaf ────────────────────────────────────
+#
+# fsck finishing a snapshot deletion collapses the deleted snapshot's parent
+# into its other child and parks it no_keys - interior nodes can't be removed
+# at runtime. redundant_interior() counted children by state, a no_keys one as
+# deleted, so the grandparent, with a live leaf on one side and the no_keys
+# chain on the other, read as collapsing into the leaf: keys at the
+# grandparent were checked as that leaf sees them. A directory deleted there,
+# whiteouts and all, was "key in missing inode, but found good inode in older
+# snapshot": brought back, with a backpointer to its whited-out dirent, and
+# check_directory_structure aborted on it (bcachefs-tools #1109, the
+# reporter's fsck). A healthy fs; fsck must find nothing.
+test_no_keys_sibling_leaf()
+{
+    run_quiet "" bcachefs format -f ${ktest_scratch_dev[0]}
+    mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
+
+    bcachefs subvolume create /mnt/s
+    mkdir /mnt/s/d
+    local f
+    for f in 1 2 3; do echo $f > /mnt/s/d/$f; done
+
+    bcachefs subvolume snapshot /mnt/s /mnt/snap-p
+    rm -rf /mnt/snap-p/d
+
+    bcachefs subvolume snapshot /mnt/s /mnt/snap-q
+    umount /mnt
+
+    # Deleted with fsck to finish it, as the reporter's will_delete nodes
+    mount -t bcachefs -o noauto_snapshot_deletion ${ktest_scratch_dev[0]} /mnt
+    bcachefs subvolume delete /mnt/snap-q
+    umount /mnt
+
+    # Finishing the deletion may count as a fix (see fsck_inflight_deletion)
+    local rc=0
+    bcachefs fsck -y ${ktest_scratch_dev[0]} || rc=$?
+    echo "fsck -y exited $rc"
+    if (( rc & ~1 )); then
+	echo "TEST FAILED: fsck -y finishing a snapshot deletion exited $rc"
+	exit 1
+    fi
+
+    kvdb -c 'list snapshots'
+
+    rc=0
+    bcachefs fsck -n ${ktest_scratch_dev[0]} || rc=$?
+    echo "fsck -n exited $rc"
+    if (( rc != 0 )); then
+	echo "TEST FAILED: fsck left errors after finishing a snapshot deletion"
+	exit 1
+    fi
+}
+
 # ── a reattach isn't visible where the inode was deleted ─────────────────
 #
 # check_unreachable_inodes reattaches an inode at its oldest version that
