@@ -732,6 +732,53 @@ test_subvol_root_reattach_names_subvol()
     assert_output_lacks ": $root_inum ->.*type dir" kvdb -c 'list dirents'
 }
 
+# ── a subvolume's dirent its parent doesn't see ──────────────────────────
+#
+# A subvolume has one dirent, visible in its parent: rename and unlink delete
+# it, never white it out. One a whiteout hides from the parent isn't its name.
+# check_dirents accepted any dirent at an ancestor of the parent's snapshot,
+# though, and each run wrote the root's backpointer back to it after
+# check_inodes, which looks the name up from the parent, had cleared it
+# (bcachefs-tools #1109). The dirent goes, and the subvolume is reattached.
+test_subvol_dirent_hidden_from_parent()
+{
+    run_quiet "" bcachefs format -f ${ktest_scratch_dev[0]}
+    mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
+    bcachefs subvolume create /mnt/sub
+    echo sub-data > /mnt/sub/file
+    bcachefs subvolume snapshot /mnt /mnt/snap
+    umount /mnt
+
+    # Snapshotting moved the root subvolume to a new leaf, and left the dirent
+    # at its old snapshot, now interior
+    local dirent=$(dirent_pos sub)
+    local leaf=$(subvol_snapshot 1)
+    local sub=$(kvdb -c 'list dirents' |
+		sed -n 's/.*: sub -> .* -> \([0-9]*\) type subvol.*/\1/p')
+    if [[ -z $dirent || -z $sub || $dirent == *:$leaf ]]; then
+	echo "TEST FAILED: no dirent sub to a subvolume below the root subvolume's leaf $leaf ('$dirent', '$sub')"
+	exit 1
+    fi
+
+    kvdb_rw -c "set dirents ${dirent%:*}:$leaf whiteout"
+
+    echo "=== post-surgery:"
+    kvdb -c 'list dirents' || true
+
+    skip_snaps=ALL
+    ktest_expect_sb_errors="dirent_not_visible_in_parent_subvol|inode_points_to_missing_dirent|inode_unreachable"
+
+    check_fsck repair
+
+    kvdb -c 'list dirents' || true
+    assert_output_lacks ": sub ->" kvdb -c 'list dirents'
+    assert_output_has ": subvol-$sub ->.*type subvol" kvdb -c 'list dirents'
+
+    mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
+    [[ $(cat /mnt/lost+found/subvol-$sub/file) == sub-data ]]
+    umount /mnt
+}
+
 # ── a snapshotted subvolume that loses its key must come back ────────────
 #
 # Delete the subvolume key of a subvolume that has been snapshotted, and fsck
