@@ -1585,61 +1585,121 @@ test_sb_in_user_bucket_repair()
     umount /mnt
 }
 
-# https://github.com/koverstreet/bcachefs-tools/pull/1263
-# A crash can lose an in-flight journal write while later noflush writes
-# survive. The backwards walk from the head must still find the last flush
-# on the far side of the hole.
-test_journal_read_hole()
+# @1's journal as list_journal reads it, to $ktest_tmp/journal_list; its
+# entries, one line per replica, to $ktest_tmp/journal_entries:
+#   seq flush last_seq dev bucket offset sector
+journal_entries()
 {
-    set_watchdog 120
+    bcachefs list_journal -aBH "$1" > "$ktest_tmp/journal_list" 2>&1
+    # an entry recovery won't replay has its header lines marked with a '*'
+    awk '
+        /journal entry/     { seq = $NF }
+        /^[* ]*flush /      { flush = $NF }
+        /^[* ]*last seq /   { last_seq = $NF }
+        # written at <name> <dev>:<bucket>:<offset> (sector N) [<name> ...]
+        /written at/ {
+            for (i = 1; i <= NF; i++)
+                if ($i == "(sector") {
+                    split($(i - 1), p, ":")
+                    print seq, flush, last_seq, p[1], p[2], p[3], $(i + 1) + 0
+                }
+        }' "$ktest_tmp/journal_list" > "$ktest_tmp/journal_entries"
+}
 
-    local dev=${ktest_scratch_dev[0]}
-    local headers=$ktest_tmp/journal_headers
-    local flush sector
+# The journal buckets a crash may have left empty, oldest first: every one
+# starting with an entry recovery doesn't replay - its "unflushed" range, past
+# the newest flush entry. A flush write waits on every write before it, so
+# it's those a crash loses.
+journal_unflushed_buckets()
+{
+    local first
 
-    # 128 journal buckets here, large enough to use the binary search.
+    first=$(sed -n 's/.*(unflushed \([0-9]*\)-[0-9]*).*/\1/p' "$ktest_tmp/journal_list" | head -1)
+    [[ -n $first ]] || return 0
+
+    awk -v first="$first" '$6 == 0 && $1 >= first { print $1, $5 }' "$ktest_tmp/journal_entries" |
+        sort -n | awk '{ print $2 }'
+}
+
+# A synced marker, then journal buckets of unflushed entries - the flush
+# delay keeps them noflush - and a crash.
+journal_hole_setup()
+{
+    local dev=$1
+
+    # 128 journal buckets here, enough for the binary search fast path.
     run_quiet "" bcachefs format -f --bucket_size=256k --nodiscard "$dev"
     mount -t bcachefs -o journal_flush_delay=60000 "$dev" /mnt
     echo durable > /mnt/marker
     sync
 
-    # Fill several journal buckets without another sync, then crash.
-    dd if=/dev/zero of=/mnt/data bs=4k count=4096 oflag=direct
+    dd if=/dev/zero of=/mnt/data bs=4k count=4096 oflag=direct status=none
     echo 1 > /sys/fs/bcachefs/*/internal/trigger_emergency_read_only
     umount /mnt
+}
 
-    # -B includes the unflushed tail. Pick an odd journal bucket strictly
-    # between the last flush and the head: the binary search probes even
-    # indices first, so it finds the newer entries beyond the hole.
-    bcachefs list_journal -aBH "$dev" > "$headers"
-    read -r flush sector < <(awk '
-        /journal entry/ { seq = $NF }
-        /flush[[:space:]]+1$/ { flush = seq; hole = 0 }
-        # written at <name> <dev>:<journal bucket>:<offset> (sector N)
-        /written at/ && $(NF-1) == "(sector" {
-            split($(NF-2), p, ":")
-            if (seq > flush && !hole && p[2] % 2 && p[3] == 0) {
-                hole = p[2]
-                sector = $NF + 0
-            }
-        }
-        END {
-            if (flush && hole && p[2] > hole && sector > 0 && sector % 512 == 0)
-                print flush, sector
-        }
-    ' "$headers") || {
-        cat "$headers"
-        echo "No interior noflush bucket found"
+# Zero journal bucket @2 of @1: the write that would have started it never
+# landed, nor anything after it in the bucket.
+journal_zero_bucket()
+{
+    local dev=$1 bucket=$2 sector
+
+    sector=$(awk -v b="$bucket" '$5 == b && $6 == 0 { print $7; exit }' "$ktest_tmp/journal_entries")
+    if [[ -z $bucket || -z $sector ]]; then
+        echo "TEST BROKEN: no journal bucket '$bucket' to zero"
         return 1
-    }
+    fi
+    echo "zeroing journal bucket $bucket at sector $sector"
+    dd if=/dev/zero of="$dev" bs=256k seek=$((sector / 512)) count=1 oflag=direct status=none
+}
 
-    echo "Last flush $flush, zeroing journal bucket at sector $sector"
-    dd if=/dev/zero of="$dev" bs=256k seek=$((sector / 512)) count=1 oflag=direct
+# A crash can leave journal buckets empty among the newest: a flush write
+# waiting on its preflushes, its bucket allocated, with noflush writes landed
+# past it (bcachefs-tools#1262). Wherever the holes are - where the fast
+# path's binary search probes or not, in the head bucket, more than one - a
+# normal mount must find the last flush entry on the far side and replay the
+# synced marker.
+test_journal_read_hole()
+{
+    set_watchdog 1200
 
-    # A normal mount must replay the synced marker without fsck.
-    mount -t bcachefs "$dev" /mnt
-    grep -qx durable /mnt/marker
-    umount /mnt
+    local dev=${ktest_scratch_dev[0]}
+    local holes=() buckets nr k
+
+    journal_hole_setup "$dev"
+    journal_entries "$dev"
+    buckets=($(journal_unflushed_buckets))
+    nr=${#buckets[@]}
+
+    if (( nr < 3 )); then
+        grep -E "replaying|unflushed" "$ktest_tmp/journal_list" || true
+        cat "$ktest_tmp/journal_entries"
+        echo "TEST BROKEN: only $nr buckets of unflushed entries"
+        return 1
+    fi
+
+    # each one alone, then the second and second to last together
+    for ((k = 0; k < nr; k++)); do
+        holes+=("$k")
+    done
+    holes+=("1 $((nr - 2))")
+
+    for h in "${holes[@]}"; do
+        echo "=== holes at unflushed bucket(s) $h of $nr"
+        if [[ $h != "${holes[0]}" ]]; then
+            journal_hole_setup "$dev"
+            journal_entries "$dev"
+            buckets=($(journal_unflushed_buckets))
+        fi
+
+        for k in $h; do
+            journal_zero_bucket "$dev" "${buckets[$k]:-}"
+        done
+
+        mount -t bcachefs "$dev" /mnt
+        grep -qx durable /mnt/marker
+        umount /mnt
+    done
 
     bcachefs_test_end_checks "$dev"
 }
