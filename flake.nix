@@ -18,6 +18,11 @@
         # test, and the qemu test runtime. Without this, btk builds depend on
         # whatever the invoking shell's profile happens to carry — missing
         # python3/libelf/gmp surface as buried mid-build failures.
+        # bcachefs's in-tree build runs a bindgen it builds with cargo, which
+        # loads libclang at runtime by LIBCLANG_PATH: nixpkgs' rust-bindgen
+        # wrapper sets its own, not the environment's.
+        libclangPath = "${pkgs.llvmPackages.libclang.lib}/lib";
+
         kernelBuildDeps = with pkgs; [
           # kernel build
           gcc gnumake flex bison bc perl pahole
@@ -72,7 +77,8 @@
             for s in ktest build-test-kernel upstream-kernel-build \
                      kernel-store-producer ktest-deploy; do
               makeWrapper $out/share/ktest/$s $out/bin/$s \
-                --prefix PATH : ${pkgs.lib.makeBinPath (scriptDeps ++ kernelBuildDeps)}
+                --prefix PATH : ${pkgs.lib.makeBinPath (scriptDeps ++ kernelBuildDeps)} \
+                --set-default LIBCLANG_PATH ${libclangPath}
             done
             runHook postInstall
           '';
@@ -92,6 +98,7 @@
           packages = kernelBuildDeps;
           # In-tree rust builds compile core from source:
           RUST_LIB_SRC = "${pkgs.rustPlatform.rustLibSrc}";
+          LIBCLANG_PATH = libclangPath;
         };
       });
 }
