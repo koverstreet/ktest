@@ -2813,5 +2813,50 @@ test_ec_raise_parity()
     return $ret
 }
 
+# Checking whether to raise a stripe used to keep a path for every extent
+# and inode in it, overflowing the transaction's 1024 paths.
+test_ec_raise_parity_many_inodes_per_stripe()
+{
+    set_watchdog 300
+
+    local devs=("${ktest_scratch_dev[@]:0:5}")
+
+    # Fill one 2+2 stripe, leaving the fifth device for the third parity block.
+    run_quiet "" bcachefs format -f		\
+	--erasure_code				\
+	--replicas=3				\
+	--ec_max_data_blocks=2			\
+	--bucket_size=4M			\
+	--block_size=4k				\
+	"${devs[@]}"
+    mount -t bcachefs "$(join_by : "${devs[@]}")" /mnt
+
+    head -c 8M /dev/urandom | split -b 4K -a 3 - /mnt/f
+    (cd /mnt && md5sum f*) > "$ktest_out/md5"
+    umount /mnt
+
+    # One block per file, so each stripe pointer represents one file.
+    if ! bcachefs list -b extents "${devs[@]}" | awk '
+	$1 == "stripe_ptr:" && ++files[$3] > 1024 { found = 1 }
+	END { exit !found }'; then
+	echo "NOT ARMED: no stripe spans more than 1024 files"
+	return 1
+    fi
+
+    mount -t bcachefs "$(join_by : "${devs[@]}")" /mnt
+    bcachefs set-fs-option --data_replicas=4 /mnt
+    timeout 120 bcachefs reconcile wait -t replicas,high_priority,stripes /mnt
+
+    if [[ $(ec_data_where 'p == 3') == 0 || $(ec_data_where 'p == 2') != 0 ]]; then
+	echo "ERROR: expected data in 3-parity stripes after raising data_replicas to 4"
+	bcachefs fs usage -f replicas /mnt
+	return 1
+    fi
+    (cd /mnt && md5sum --quiet -c "$ktest_out/md5")
+
+    umount /mnt
+    bcachefs fsck -ny "${devs[@]}"
+    bcachefs_test_end_checks ${devs[0]}
+}
 
 main "$@"
