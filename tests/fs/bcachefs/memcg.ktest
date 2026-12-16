@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# The btree cache under a cgroup memory limit (bcachefs-tools#976, TiCPU's
+# reproducer): the nodes a walk faults in are charged to the walker's cgroup,
+# and memory.high has to be able to reclaim them.
+
+. "$(dirname "$(readlink -e "${BASH_SOURCE[0]}")")/bcachefs-test-libs.sh"
+
+require-kernel-config MEMCG
+
+config-scratch-devs 8G
+config-mem 8G
+
+test_btree_cache_memory_high()
+{
+    set_watchdog 900
+
+    local high=$((64 << 20))
+    local cg=/sys/fs/cgroup/btree-walk
+
+    run_quiet "" bcachefs format -f ${ktest_scratch_dev[0]}
+    mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
+
+    for d in $(seq 0 59); do
+	mkdir /mnt/$d
+	(cd /mnt/$d && seq 10000 | xargs touch)
+    done
+
+    umount /mnt
+    mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
+    echo "btree cache cold: $(cat /sys/fs/bcachefs/*/btree_cache_size)"
+
+    grep -qw memory /sys/fs/cgroup/cgroup.subtree_control ||
+	echo +memory > /sys/fs/cgroup/cgroup.subtree_control
+    mkdir $cg
+    echo $high > $cg/memory.high
+
+    local start=$SECONDS ret=0
+    (echo $BASHPID > $cg/cgroup.procs
+     exec timeout 300 find /mnt -xdev -printf '%s\n') > /dev/null || ret=$?
+
+    local current=$(cat $cg/memory.current)
+    echo "walk: rc $ret in $((SECONDS - start))s, memory.current $current, memory.high $high"
+    echo "btree cache after: $(cat /sys/fs/bcachefs/*/btree_cache_size)"
+    grep -E "^(anon|file|kernel|slab|slab_reclaimable|slab_unreclaimable) " $cg/memory.stat
+    cat $cg/memory.events
+
+    rmdir $cg
+    umount /mnt
+
+    if [[ $ret != 0 ]]; then
+	echo "ERROR: the walk didn't finish (rc $ret): throttled at memory.high with nothing to reclaim"
+	return 1
+    fi
+    if [[ $current -gt $((high * 2)) ]]; then
+	echo "ERROR: memory.current $current, more than twice memory.high $high: the btree cache it was charged isn't reclaimed"
+	return 1
+    fi
+}
+
+main "$@"
