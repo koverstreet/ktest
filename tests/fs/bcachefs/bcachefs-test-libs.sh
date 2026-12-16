@@ -308,7 +308,9 @@ bcachefs_mem_in_use()
     done 2> /dev/null
     echo 1 > /sys/module/rcutree/parameters/do_rcu_barrier
 
-    # check_for_deadlock's allocations are module lifetime, not fs:
+    # Module lifetime per-cpu buffers, grown under load and kept, not fs
+    # allocations: the cycle detector's waitlists (LockGraph's, by their
+    # element type), and the module's rcu_pending pools' Seq vectors.
 
     # We get spurious leaks from readpage_bio_extend; the pagecache likes to
     # hold onto folios way longer than it should
@@ -320,7 +322,8 @@ bcachefs_mem_in_use()
     [[ -e $base ]] || base=/dev/null
 
     bcachefs_allocinfo|
-	grep -v "func:bch2_check_for_deadlock"|
+	grep -v "MaybeUninit<&util::place::Placed<locking::six::SixLockWaiter"|
+	grep -v "func:\[util::rcu_pending::Seq\]"|
 	grep -v "func:readpage_bio_extend"|
 	awk -v base="$base" '
 	     function site(l) { sub(/^ *[0-9]+ +[0-9]+ +/, "", l); return l }
