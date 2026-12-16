@@ -2858,4 +2858,417 @@ test_ec_raise_parity_many_files()
     bcachefs_test_end_checks ${ktest_scratch_dev[0]}
 }
 
+# Changing a stripe's redundancy to what its extents want: a stripe is raised,
+# lowered or kept as is, by what costs least IO, and its extents that want
+# otherwise are moved out. Lowering drops trailing parity in place, keeping
+# the stripe. Stripes here are 3+P of 1M buckets. In a mixed stripe the two
+# dirs' data is 9:1 by size, so the majority decides: a raise costs about
+# (3 + P) buckets of IO, and moving 90% of the stripe out costs more.
+
+red_format()
+{
+    run_quiet "" bcachefs format -f		\
+	--erasure_code				\
+	--replicas=$1				\
+	--ec_max_data_blocks=3			\
+	--bucket_size=1M			\
+	"${ktest_scratch_dev[@]}"
+    red_mount
+}
+
+red_mount()
+{
+    mount -t bcachefs "$(join_by : "${ktest_scratch_dev[@]}")" /mnt
+}
+
+red_umount()
+{
+    local i
+    for (( i = 0; i < 30; i++ )); do
+	umount /mnt && return 0
+	sleep 1
+    done
+    return 1
+}
+
+# Not erasure_code: data written into a stripe still being made waits on it
+red_wait()
+{
+    timeout 180 bcachefs reconcile wait -t replicas,high_priority,stripes /mnt || true
+}
+
+# red_write <dir> <KiB> [<dir2> <KiB2>]: 64 files of <KiB> in /mnt/<dir>,
+# alternating with 64 of <KiB2> in /mnt/<dir2>. One process writes them all:
+# writeback's write point is the writer's, so the two dirs share buckets, and
+# so stripes.
+red_write()
+{
+    local src i files=()
+    src=$(mktemp -d)
+    mkdir -p "$src/$1" ${3:+"$src/$3"}
+    for i in $(seq -w 0 63); do
+	head -c "$2K" /dev/urandom > "$src/$1/$i"
+	files+=("$1/$i")
+	if [[ -n ${3:-} ]]; then
+	    head -c "$4K" /dev/urandom > "$src/$3/$i"
+	    files+=("$3/$i")
+	fi
+    done
+    (cd "$src" && md5sum "${files[@]}") > "$ktest_out/md5"
+    tar -C "$src" -cf - "${files[@]}" | tar -C /mnt -xf -
+    rm -rf "$src"
+    sync
+}
+
+red_inodes()
+{
+    stat -c %i /mnt/$1/* | tr '\n' ' '
+}
+
+# Listings of the unmounted filesystem's stripes and extents, as <name>
+red_list()
+{
+    bcachefs list -b stripes "${ktest_scratch_dev[@]}" > "$ktest_out/$1.stripes"
+    bcachefs list -b extents "${ktest_scratch_dev[@]}" > "$ktest_out/$1.extents"
+}
+
+# "idx parity" of each stripe in listing <name>
+red_stripes()
+{
+    awk '{
+	    for (i = 2; i < NF; i++) {
+		if ($(i - 1) == "type" && $i == "stripe") {
+		    split($(i + 1), p, ":")
+		    idx = p[2]
+		}
+		if ($i == "blocks" && idx != "") {
+		    split($(i + 1), b, ":")
+		    print idx, b[2]
+		    idx = ""
+		}
+	    }
+	}' "$ktest_out/$1.stripes"
+}
+
+# red_ptrs <name> <inode>...: the stripe of each stripe pointer of the
+# inodes' extents in listing <name>
+red_ptrs()
+{
+    awk -v want="$2" '
+	BEGIN { n = split(want, w, " "); for (i = 1; i <= n; i++) W[w[i]] = 1 }
+	{
+	    for (i = 2; i < NF; i++)
+		if ($(i - 1) == "type") {
+		    split($(i + 1), p, ":")
+		    on = $i == "extent" && (p[1] in W)
+		}
+	}
+	on && $1 == "stripe_ptr:" { print $3 }' "$ktest_out/$1.extents"
+}
+
+# red_parity <name> <parity> <dir> <inode>...: no stripe pointer of the
+# inodes' extents into a stripe of another parity
+red_parity()
+{
+    local p
+    p=$(awk 'NR == FNR { p[$1] = $2; next }
+	     { n[($1 in p) ? p[$1] : "gone"]++ }
+	     END { for (k in n) print k, n[k] }' \
+	<(red_stripes "$1") <(red_ptrs "$1" "$4") | sort)
+    echo "$3: stripe pointers by parity:" $p
+    if [[ -n $p && ! $p =~ ^$2\ [0-9]+$ ]]; then
+	echo "ERROR: $3 should be only in $2-parity stripes"
+	return 1
+    fi
+}
+
+# red_stripes_not_at <name> <parity> <idx>...: those of the stripes that
+# listing <name> doesn't have at <parity>, as "idx parity", or "idx gone"
+red_stripes_not_at()
+{
+    local name=$1 parity=$2
+    shift 2
+    awk -v want="$*" -v parity="$parity" '
+	BEGIN { n = split(want, w, " "); for (i = 1; i <= n; i++) W[w[i]] = 1 }
+	{ have[$1] = $2 }
+	END {
+	    for (i in W)
+		if (!(i in have))		print i, "gone"
+		else if (have[i] != parity)	print i, have[i]
+	}' <(red_stripes "$name")
+}
+
+# Listing "before", and a stripe holding both dirs' data, or NOT ARMED
+red_list_mixed()
+{
+    local a=$1 b=$2
+    red_umount
+    red_list before
+    if [[ -z $(comm -12 <(red_ptrs before "$a" | sort -u) <(red_ptrs before "$b" | sort -u)) ]]; then
+	echo "NOT ARMED: no stripe holds both dirs' data - this run tests nothing"
+	return 1
+    fi
+    red_mount
+}
+
+red_check_settled()
+{
+    local ret=0 pending stripes
+    bcachefs reconcile status /mnt
+    bcachefs fs usage -f replicas /mnt
+
+    pending=$(ec_reconcile_work pending)
+    stripes=$(ec_reconcile_stripes)
+    if [[ $pending != 0 ]]; then
+	echo "ERROR: $pending of reconcile work left pending"
+	ret=1
+    fi
+    if [[ $stripes != 0 ]]; then
+	echo "ERROR: $stripes stripes still need reconcile"
+	ret=1
+    fi
+    if ! (cd /mnt && md5sum --quiet -c "$ktest_out/md5"); then
+	echo "ERROR: data changed"
+	ret=1
+    fi
+    return $ret
+}
+
+# 3+2 stripes, unmounted to list as "before"
+red_lower_setup()
+{
+    red_format 3
+    red_write a 640
+    red_wait
+
+    bcachefs fs usage -f replicas /mnt
+    if [[ $(ec_data_where 'p == 2') == 0 ]]; then
+	echo "NOT ARMED: no data in 2-parity stripes before lowering"
+	echo "data_replicas - this run tests nothing"
+	return 1
+    fi
+    red_umount
+    red_list before
+    red_mount
+}
+
+red_check_lowered()
+{
+    local ret=0 not
+    red_check_settled || ret=1
+    if [[ $(ec_data_where 'p == 2') != 0 ]]; then
+	echo "ERROR: data still in 2-parity stripes after lowering data_replicas to 2"
+	ret=1
+    fi
+
+    red_umount
+    red_list after
+    not=$(red_stripes_not_at after 1 $(red_stripes before | cut -d' ' -f1))
+    if [[ -n $not ]]; then
+	echo "ERROR: stripes not lowered in place - idx, and parity after:"
+	echo "$not"
+	ret=1
+    fi
+
+    bcachefs fsck -ny "${ktest_scratch_dev[@]}"
+    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    return $ret
+}
+
+test_ec_lower_parity()
+{
+    set_watchdog 600
+
+    red_lower_setup || return 1
+    bcachefs set-fs-option --data_replicas=2 /mnt
+    red_wait
+    red_check_lowered
+}
+
+# A lower stopped after its stripe key, before its extents' stripe pointers:
+# the logged op finishes it when the filesystem is mounted again.
+test_ec_lower_parity_resume()
+{
+    set_watchdog 600
+
+    red_lower_setup || return 1
+
+    local sysfs i
+    sysfs=$(echo /sys/fs/bcachefs/*-*-*-*-*)
+    echo stripe_update > "$sysfs/internal/logged_op_fail_next"
+    bcachefs set-fs-option --data_replicas=2 /mnt
+    for (( i = 0; i < 1200; i++ )); do
+	[[ $(cat "$sysfs/internal/logged_op_fail_next") == "(none)" ]] && break
+	sleep 0.1
+    done
+    if [[ $(cat "$sysfs/internal/logged_op_fail_next") != "(none)" ]]; then
+	echo "NOT ARMED: no stripe update ran after lowering data_replicas"
+	return 1
+    fi
+    red_umount
+
+    if ! bcachefs kvdb -c "list logged_ops POS_MIN SPOS_MAX" "${ktest_scratch_dev[@]}" |
+	    grep -E 'old_idx=([0-9]+) new_idx=\1 '; then
+	echo "ERROR: the stopped lower left no logged op to resume"
+	return 1
+    fi
+
+    red_mount
+    red_wait
+    red_check_lowered
+}
+
+# Most of each stripe wants a raise: the stripes are raised, and the rest
+# moved out.
+test_ec_raise_parity_mixed()
+{
+    set_watchdog 600
+
+    red_format 2
+    mkdir /mnt/b
+    bcachefs set-file-option --data_replicas=2 /mnt/b
+    red_write a 576 b 64
+    red_wait
+
+    local a b raises ret=0
+    a=$(red_inodes a)
+    b=$(red_inodes b)
+    red_list_mixed "$a" "$b" || return 1
+
+    bcachefs set-fs-option --data_replicas=3 /mnt
+    red_wait
+
+    red_check_settled || ret=1
+    bch_counter raises stripe_raise
+    if (( raises == 0 )); then
+	echo "ERROR: no stripe raised"
+	ret=1
+    fi
+
+    red_umount
+    red_list after
+    red_parity after 2 a "$a" || ret=1
+    red_parity after 1 b "$b" || ret=1
+
+    bcachefs fsck -ny "${ktest_scratch_dev[@]}"
+    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    return $ret
+}
+
+# Little of each stripe wants a raise: that's moved out, and the stripes
+# kept as they are.
+test_ec_decline_mixed()
+{
+    set_watchdog 600
+
+    red_format 2
+    red_write a 64 b 576
+    red_wait
+
+    local a b raises not ret=0
+    a=$(red_inodes a)
+    b=$(red_inodes b)
+    red_list_mixed "$a" "$b" || return 1
+
+    bcachefs set-file-option --data_replicas=3 /mnt/a
+    red_wait
+
+    red_check_settled || ret=1
+    bch_counter raises stripe_raise
+    if (( raises != 0 )); then
+	echo "ERROR: $raises stripes raised, for data mostly wanting 1 parity"
+	ret=1
+    fi
+
+    red_umount
+    red_list after
+    red_parity after 2 a "$a" || ret=1
+    red_parity after 1 b "$b" || ret=1
+    not=$(red_stripes_not_at after 1 $(red_ptrs before "$b" | sort -u))
+    if [[ -n $not ]]; then
+	echo "ERROR: stripes of b's not kept - idx, and parity after:"
+	echo "$not"
+	ret=1
+    fi
+
+    bcachefs fsck -ny "${ktest_scratch_dev[@]}"
+    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    return $ret
+}
+
+# Most of each stripe wants a lower: the rest is moved out first, as it would
+# lose parity it asked for, and the stripes are then lowered in place.
+test_ec_lower_parity_mixed()
+{
+    set_watchdog 600
+
+    red_format 3
+    mkdir /mnt/b
+    bcachefs set-file-option --data_replicas=3 /mnt/b
+    red_write a 576 b 64
+    red_wait
+
+    local a b not ret=0
+    a=$(red_inodes a)
+    b=$(red_inodes b)
+    red_list_mixed "$a" "$b" || return 1
+
+    bcachefs set-fs-option --data_replicas=2 /mnt
+    red_wait
+
+    red_check_settled || ret=1
+
+    red_umount
+    red_list after
+    red_parity after 1 a "$a" || ret=1
+    red_parity after 2 b "$b" || ret=1
+    not=$(red_stripes_not_at after 1 $(red_ptrs before "$a" | sort -u))
+    if [[ -n $not ]]; then
+	echo "ERROR: stripes of a's not lowered in place - idx, and parity after:"
+	echo "$not"
+	ret=1
+    fi
+
+    bcachefs fsck -ny "${ktest_scratch_dev[@]}"
+    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    return $ret
+}
+
+# data_replicas raised, and set back while the stripes are being raised: the
+# stripes pending a raise go back to as they were, and those already raised
+# are lowered again.
+test_ec_redundancy_changed_back()
+{
+    set_watchdog 600
+
+    red_format 2
+    red_write a 640
+    red_wait
+
+    bcachefs set-fs-option --data_replicas=3 /mnt
+    local i stripes ret=0
+    for (( i = 0; i < 600; i++ )); do
+	stripes=$(ec_reconcile_stripes)
+	[[ $stripes != MISSING && $stripes != 0 ]] && break
+	sleep 0.1
+    done
+    if [[ $stripes == MISSING || $stripes == 0 ]]; then
+	echo "NOT ARMED: no stripe pending a raise after raising data_replicas"
+	return 1
+    fi
+    bcachefs set-fs-option --data_replicas=2 /mnt
+    red_wait
+
+    red_check_settled || ret=1
+    if [[ $(ec_data_where 'p == 2') != 0 ]]; then
+	echo "ERROR: data in 2-parity stripes after data_replicas went back to 2"
+	ret=1
+    fi
+
+    red_umount
+    bcachefs fsck -ny "${ktest_scratch_dev[@]}"
+    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    return $ret
+}
+
 main "$@"
