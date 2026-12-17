@@ -54,7 +54,10 @@ run_tests()
     # generic/558: creates a file for every free inode - millions, since
     #   bcachefs counts free space as room for 256 byte inodes - expunged on
     #   bcachefs proper as too slow, and slower again through FUSE
-    run_fstests -e generic/108,generic/294,generic/306,generic/409,generic/410,generic/411,generic/416,generic/441,generic/452,generic/484,generic/558,generic/589,generic/731,generic/732 "$@"
+    # generic/424: statx reporting chattr's flags (append, immutable, nodump)
+    #   as attributes; FUSE never does - its inodes don't carry the flags, and
+    #   fuse_do_statx() drops a FUSE_STATX reply's attributes
+    run_fstests -e generic/108,generic/294,generic/306,generic/409,generic/410,generic/411,generic/416,generic/424,generic/441,generic/452,generic/484,generic/558,generic/589,generic/731,generic/732 "$@"
 }
 
 main "$@"
