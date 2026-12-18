@@ -319,12 +319,12 @@ test_zones_metadata_refused()
     zloop_remove 0
 }
 
-# zones that were written - some of a block, some half, one full - before
-# they were attached are the device's, not free to write: they're left as
-# they were, and the rest of the device fills round them
-test_zones_dirty_untouched()
+# a zone that was written - one of a block, one half, one full - before it
+# was attached, none of it indexed: its bucket is free, and when the
+# allocator passes it over, its zone is reset
+test_zones_dirty_reset()
 {
-    set_watchdog 300
+    set_watchdog 600
     zloop_add 0
     format_zoned_only
 
@@ -337,18 +337,66 @@ test_zones_dirty_untouched()
     check_zones_match 0
     [[ $(zones_get empty) = $((nr_zones - 4)) ]]
 
-    write_files 350
+    # the allocator gets past the first of them, a few zones in
+    write_files 30
     sync
-    (cd /mnt && sha256sum f* > /root/sums)
-    umount /mnt
-
-    [[ $(zloop_wp 0 5) = 4096 ]]
-    [[ $(zloop_wp 0 7) = $((zone_mb << 20)) ]]
+    local i
+    for i in $(seq 60); do
+	[[ $(zloop_wp 0 5) = 0 && $(zloop_wp 0 7) = 0 ]] && break
+	sleep 1
+    done
+    echo "zones 5 and 7 reset after $i s"
+    [[ $(zloop_wp 0 5) = 0 ]]
+    [[ $(zloop_wp 0 7) = 0 ]]
+    # not yet to the last: it's as it was
     [[ $(zloop_wp 0 100) = $((zone_mb << 19)) ]]
 
+    # and to it
+    for i in 0 1 2 3; do
+	dd if=/dev/urandom of=/mnt/g$i bs=1M count=120 2>/dev/null &
+    done
+    wait
+    sync
+    for i in $(seq 60); do
+	[[ $(zloop_wp 0 100) = 0 ]] && break
+	sleep 1
+    done
+    echo "zone 100 reset after $i s"
+    [[ $(zloop_wp 0 100) = 0 ]]
+
+    (cd /mnt && sha256sum f* g* > /root/sums)
+    umount /mnt
     mount_hdd
     check_zones_match 0
     (cd /mnt && sha256sum -c /root/sums)
+    check_fs
+    zloop_remove 0
+}
+
+# a device that was used before: every zone written, then formatted, which
+# leaves them as they were. Each is free, and reset as the allocator needs it
+test_zones_all_dirty()
+{
+    set_watchdog 600
+    zloop_add 0
+    local z
+    for z in $(seq 1 $((nr_zones - 1))); do
+	zone_dirty 0 $z 4096
+    done
+    format_zoned_only
+    mount_hdd
+    check_zones_match 0
+    [[ $(zones_get empty) = 0 ]]
+
+    timeout 200 dd if=/dev/urandom of=/mnt/f bs=1M count=200 2>&1 | tail -1 || true
+    [[ $(stat -c %s /mnt/f) = $((200 << 20)) ]]
+    timeout 200 sync
+    echo "written: $(zones_get empty) empty"
+    sha256sum /mnt/f > /root/sums
+    umount /mnt
+    mount_hdd
+    check_zones_match 0
+    sha256sum -c /root/sums
     check_fs
     zloop_remove 0
 }
@@ -678,27 +726,30 @@ test_full_device()
     zloop_remove 0
 }
 
-# with nothing to reset a zone yet, space freed isn't space the zoned device
-# has back - its zones stay as they were. Written once, deleted, written again:
-# the second spills to the ordinary device. When zones are reset, they're empty
-# again after the delete.
+# the zoned device filled, then what filled it deleted, and filled again: the
+# second can only be written if its zones are reset. There's no other device
+# for user data, so a write that can't be had waits for ever
 test_full_then_deleted()
 {
-    set_watchdog 900
+    set_watchdog 600
     zloop_add 0
-    format_hdd
+    format_zoned_only
     mount_hdd
 
     dd if=/dev/zero of=/mnt/big bs=1M count=1500 2>/dev/null
     sync
-    echo "written:"; zones_attr
+    echo "written: $(zones_get empty) empty"
     rm /mnt/big
     sync
-    sleep 3
-    echo "deleted:"; zones_attr
-    dd if=/dev/zero of=/mnt/again bs=1M count=1500 2>/dev/null
-    sync
-    echo "written again:"; zones_attr
+
+    local ret=0
+    timeout 300 dd if=/dev/zero of=/mnt/again bs=1M count=1500 2>&1 | tail -1 || true
+    [[ $(stat -c %s /mnt/again) = $((1500 << 20)) ]]
+    # written out, which needs its zones empty
+    timeout 300 sync
+    echo "written again: $(zones_get empty) empty"
+    (( $(zones_get empty) < 150 ))
+    check_zones_match 0
     umount /mnt
     mount_hdd
     check_zones_match 0
