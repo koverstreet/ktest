@@ -4,9 +4,12 @@
 
 require-kernel-config BLK_DEV_ZONED
 require-kernel-config BLK_DEV_ZONED_LOOP
+require-kernel-config FAIL_MAKE_REQUEST
+require-kernel-config FAULT_INJECTION_DEBUG_FS
 
 # Metadata and the journal go on this scratch device. The zoned device
 # holds user data only: a bucket in a sequential zone can't be either.
+config-scratch-devs 4G
 config-scratch-devs 4G
 
 # 512 zones of 4M, the first conventional. 512 buckets is the fewest a
@@ -18,13 +21,13 @@ zloop_dir=/var/local/zloop
 # zloop_add <id> [conv_zones]: /dev/zloop<id>
 zloop_add()
 {
-    local id=$1 conv=${2:-1}
+    local id=$1 conv=${2:-1} extra=${3:+,$3}
 
     # Fresh zones: remove a device left by a failed test, and its files.
     echo "remove id=$id" > /dev/zloop-control 2> /dev/null || true
     rm -rf $zloop_dir/$id
     mkdir -p $zloop_dir/$id
-    echo "add id=$id,capacity_mb=$((zone_mb * nr_zones)),zone_size_mb=$zone_mb,conv_zones=$conv,base_dir=$zloop_dir" \
+    echo "add id=$id,capacity_mb=$((zone_mb * nr_zones)),zone_size_mb=$zone_mb,conv_zones=$conv,base_dir=$zloop_dir$extra" \
 	> /dev/zloop-control
     udevadm settle || true
 }
@@ -40,15 +43,37 @@ zloop_wp()
     stat -c %s $(printf "$zloop_dir/$1/seq-%06u" $2)
 }
 
+# dev-<$1, 1>'s zones file
 zones_attr()
 {
-    cat /sys/fs/bcachefs/*/dev-1/zones
+    cat /sys/fs/bcachefs/*/dev-${1:-1}/zones
 }
 
-# zones file line by key: print its number
+# zones file line by key: print its number: zones_get <key> [dev]
 zones_get()
 {
-    zones_attr | awk -v k=$1 '$1 == k { print $2 }'
+    zones_attr ${2:-1} | awk -v k=$1 '$1 == k { print $2 }'
+}
+
+# what the device says, not bcachefs: its zones with nothing written
+zloop_empty()
+{
+    find $zloop_dir/$1 -name 'seq-*' -size 0 | wc -l
+}
+
+# right after attach, bcachefs's empty zones are the device's
+check_zones_match()
+{
+    local id=$1 dev=${2:-1}
+    [[ $(zones_get empty $dev) = $(zloop_empty $id) ]] ||
+	{ echo "bcachefs says $(zones_get empty $dev) empty, the device $(zloop_empty $id)"; return 1; }
+}
+
+# write $3 bytes at the start of zone $2 of /dev/zloop$1: as a crash after
+# a write, before it was indexed, leaves it
+zone_dirty()
+{
+    dd if=/dev/urandom of=/dev/zloop$1 bs=4k count=$(($3 / 4096)) seek=$(($2 * zone_mb * 256)) oflag=direct 2>/dev/null
 }
 
 test_zones_attach()
@@ -143,6 +168,572 @@ test_zones_format_refuses()
     assert_fails_with "sequential"						\
 	bcachefs format -f ${ktest_scratch_dev[0]}				\
 	--bucket_size=${zone_mb}M --data_allowed=user /dev/zloop0
+    zloop_remove 0
+}
+
+# the metadata on the ordinary device, user data written to the zoned one
+format_hdd()
+{
+    run_quiet "" bcachefs format -f				\
+	--foreground_target=hdd --metadata_target=ssd		\
+	--label=ssd.ssd1 ${ktest_scratch_dev[0]}		\
+	--label=hdd.hdd1 --bucket_size=${zone_mb}M --data_allowed=user /dev/zloop0
+}
+
+# user data on the zoned device alone: the ordinary one has the metadata
+format_zoned_only()
+{
+    run_quiet "" bcachefs format -f "$@"				\
+	--data_allowed=journal,btree --label=ssd.ssd1 ${ktest_scratch_dev[0]}	\
+	--data_allowed=user --label=hdd.hdd1 --bucket_size=${zone_mb}M /dev/zloop0
+}
+
+mount_hdd()
+{
+    mount -t bcachefs ${ktest_scratch_dev[0]}:/dev/zloop0 /mnt
+}
+
+# files f0..f3 of $1 MB, written in parallel
+write_files()
+{
+    local mb=$1 i
+    shift
+    for i in 0 1 2 3; do
+	dd if=/dev/urandom of=/mnt/f$i bs=1M count=$mb "$@" 2>/dev/null &
+    done
+    wait
+}
+
+check_fs()
+{
+    umount /mnt 2>/dev/null || true
+    bcachefs fsck -ny ${ktest_scratch_dev[0]}:/dev/zloop0 "$@"
+}
+
+# data written in parallel to sequential zones, by zone append, read back:
+# each write is placed by the device, in whatever order they arrive in
+append_roundtrip()
+{
+    local direct=${1:-}
+
+    format_hdd
+    mount -t bcachefs ${ktest_scratch_dev[0]}:/dev/zloop0 /mnt
+
+    local i
+    for i in 0 1 2 3; do
+	dd if=/dev/urandom of=/mnt/f$i bs=1M count=100 ${direct:+oflag=direct} &
+    done
+    wait
+    sync
+    (cd /mnt && sha256sum f* > /root/sums)
+    zones_attr
+
+    # it went to the zoned device, and into zones that are no longer empty
+    local empty=$(zones_get empty)
+    echo "empty zones: $empty"
+    (( empty < nr_zones - 1 - 90 ))
+
+    umount /mnt
+    mount -t bcachefs ${ktest_scratch_dev[0]}:/dev/zloop0 /mnt
+    (cd /mnt && sha256sum -c /root/sums)
+    umount /mnt
+
+    bcachefs fsck -ny ${ktest_scratch_dev[0]}:/dev/zloop0
+    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    zloop_remove 0
+}
+
+test_append_native()
+{
+    set_watchdog 300
+    zloop_add 0 1 zone_append=1
+    append_roundtrip
+}
+
+test_append_native_direct()
+{
+    set_watchdog 300
+    zloop_add 0 1 zone_append=1
+    append_roundtrip direct
+}
+
+# the block layer makes a write of an append, as for a drive without one
+test_append_emulated()
+{
+    set_watchdog 300
+    zloop_add 0 1 zone_append=0
+    append_roundtrip
+}
+
+test_append_emulated_direct()
+{
+    set_watchdog 300
+    zloop_add 0 1 zone_append=0
+    append_roundtrip direct
+}
+
+# --- edge cases -----------------------------------------------------------
+
+# a zone's capacity under its size isn't a bucket's whole
+test_zones_capacity_below_size()
+{
+    set_watchdog 120
+    zloop_add 0 1 zone_capacity_mb=3
+    assert_fails_with "capacity"						\
+	bcachefs format -f ${ktest_scratch_dev[0]}				\
+	--bucket_size=${zone_mb}M --data_allowed=user /dev/zloop0
+    zloop_remove 0
+}
+
+# the device is bigger than its buckets, and ends in a short zone
+test_zones_short_last_zone()
+{
+    set_watchdog 120
+    zloop_add 0 1 capacity_mb=$((zone_mb * nr_zones + 2))
+    format_zoned_only
+    mount_hdd
+    zones_attr
+    [[ $(zones_get nbuckets) = $nr_zones ]]
+    [[ $(zones_get sequential) = $((nr_zones - 1)) ]]
+    check_zones_match 0
+    write_files 50
+    sync
+    check_fs
+    zloop_remove 0
+}
+
+# metadata, and the journal, are written at offsets they name: not to a
+# zone that's written at its write pointer
+test_zones_metadata_refused()
+{
+    set_watchdog 120
+    zloop_add 0
+    assert_fails_with "user data only"						\
+	bcachefs format -f ${ktest_scratch_dev[0]} --bucket_size=${zone_mb}M /dev/zloop0
+    assert_fails_with "user data only"						\
+	bcachefs format -f ${ktest_scratch_dev[0]}				\
+	--bucket_size=${zone_mb}M --data_allowed=btree,user /dev/zloop0
+    assert_fails_with "user data only"						\
+	bcachefs format -f ${ktest_scratch_dev[0]}				\
+	--bucket_size=${zone_mb}M --data_allowed=journal,user /dev/zloop0
+    zloop_remove 0
+}
+
+# zones that were written - some of a block, some half, one full - before
+# they were attached are the device's, not free to write: they're left as
+# they were, and the rest of the device fills round them
+test_zones_dirty_untouched()
+{
+    set_watchdog 300
+    zloop_add 0
+    format_zoned_only
+
+    zone_dirty 0 5 4096
+    zone_dirty 0 7 $((zone_mb << 20))
+    zone_dirty 0 100 $((zone_mb << 19))
+    [[ $(zloop_wp 0 7) = $((zone_mb << 20)) ]]
+
+    mount_hdd
+    check_zones_match 0
+    [[ $(zones_get empty) = $((nr_zones - 4)) ]]
+
+    write_files 350
+    sync
+    (cd /mnt && sha256sum f* > /root/sums)
+    umount /mnt
+
+    [[ $(zloop_wp 0 5) = 4096 ]]
+    [[ $(zloop_wp 0 7) = $((zone_mb << 20)) ]]
+    [[ $(zloop_wp 0 100) = $((zone_mb << 19)) ]]
+
+    mount_hdd
+    check_zones_match 0
+    (cd /mnt && sha256sum -c /root/sums)
+    check_fs
+    zloop_remove 0
+}
+
+# the zone state after attach is the device's, however it got that way: a
+# crash with writes in flight leaves zones written and never indexed
+test_zones_after_crash()
+{
+    set_watchdog 300
+    zloop_add 0
+    format_zoned_only
+    mount_hdd
+
+    dd if=/dev/urandom of=/mnt/safe bs=1M count=20 conv=fsync 2>/dev/null
+    sha256sum /mnt/safe > /root/sums
+    write_files 200 &
+    sleep 2
+    $ktest_dir/tests/fs/xfstests/src/godown -f /mnt
+    wait || true
+    umount /mnt
+
+    mount_hdd
+    check_zones_match 0
+    sha256sum -c /root/sums
+    # and writable: past the zones that crash left written
+    dd if=/dev/urandom of=/mnt/after bs=1M count=100 2>/dev/null
+    sync
+    check_fs
+    zloop_remove 0
+}
+
+# two replicas, one a write and one an append: each has its own offset
+test_append_mixed_replicas()
+{
+    set_watchdog 300
+    zloop_add 0
+    run_quiet "" bcachefs format -f --data_replicas=2				\
+	--label=ssd.ssd1 ${ktest_scratch_dev[0]}				\
+	--data_allowed=user --label=hdd.hdd1 --bucket_size=${zone_mb}M /dev/zloop0
+    mount_hdd
+    write_files 100
+    sync
+    (cd /mnt && sha256sum f* > /root/sums)
+    bcachefs scrub /mnt
+    umount /mnt
+    mount_hdd
+    check_zones_match 0
+    (cd /mnt && sha256sum -c /root/sums)
+    bcachefs scrub /mnt
+    check_fs
+    zloop_remove 0
+}
+
+# two replicas, both appends: where each device put them differs
+test_append_two_zoned()
+{
+    set_watchdog 300
+    zloop_add 0
+    zloop_add 1
+    run_quiet "" bcachefs format -f --data_replicas=2				\
+	--data_allowed=journal,btree --label=ssd.ssd1 ${ktest_scratch_dev[0]}	\
+	--data_allowed=user --label=hdd.hdd1 --bucket_size=${zone_mb}M /dev/zloop0 \
+	--data_allowed=user --label=hdd.hdd2 --bucket_size=${zone_mb}M /dev/zloop1
+    mount -t bcachefs ${ktest_scratch_dev[0]}:/dev/zloop0:/dev/zloop1 /mnt
+    # unevenly: some in flight to each zone
+    write_files 60
+    dd if=/dev/urandom of=/mnt/small bs=4k count=3 2>/dev/null
+    sync
+    (cd /mnt && sha256sum f* small > /root/sums)
+    bcachefs scrub /mnt
+    umount /mnt
+    mount -t bcachefs ${ktest_scratch_dev[0]}:/dev/zloop0:/dev/zloop1 /mnt
+    check_zones_match 0 1
+    check_zones_match 1 2
+    (cd /mnt && sha256sum -c /root/sums)
+    bcachefs scrub /mnt
+    umount /mnt
+    bcachefs fsck -ny ${ktest_scratch_dev[0]}:/dev/zloop0:/dev/zloop1
+    zloop_remove 0
+    zloop_remove 1
+}
+
+# data written to the ordinary device, then moved to the zoned one by
+# reconcile - which writes extents as they are, not as a write does
+moves_run()
+{
+    run_quiet "" bcachefs format -f "$@"					\
+	--foreground_target=ssd --background_target=hdd				\
+	--label=ssd.ssd1 ${ktest_scratch_dev[0]}				\
+	--data_allowed=user --label=hdd.hdd1 --bucket_size=${zone_mb}M /dev/zloop0
+    mount_hdd
+
+    local i
+    for i in 0 1 2 3; do
+	base64 -w0 /dev/urandom | head -c $((50 << 20)) > /mnt/f$i &
+    done
+    wait
+    head -c $((30 << 20)) /dev/urandom > /mnt/incompressible
+    dd if=/dev/urandom of=/mnt/small bs=4k count=5 2>/dev/null
+    sync
+    (cd /mnt && sha256sum f* incompressible small > /root/sums)
+
+    timeout 280 bcachefs reconcile wait /mnt || true
+    sync
+    zones_attr
+    # it moved: zones were written
+    (( $(zones_get empty) < nr_zones - 1 - 20 ))
+    (cd /mnt && sha256sum -c /root/sums)
+
+    umount /mnt
+    mount_hdd
+    check_zones_match 0
+    (cd /mnt && sha256sum -c /root/sums)
+    bcachefs scrub /mnt
+    check_fs
+    zloop_remove 0
+}
+
+test_moves_plain()
+{
+    set_watchdog 600
+    zloop_add 0
+    moves_run
+}
+
+test_moves_compressed()
+{
+    set_watchdog 600
+    zloop_add 0
+    moves_run --compression=lz4 --background_compression=zstd
+}
+
+test_moves_big_extents()
+{
+    set_watchdog 600
+    zloop_add 0
+    moves_run --encoded_extent_max=2M --compression=zstd
+}
+
+# the other way: off the zoned device
+test_evacuate_zoned()
+{
+    set_watchdog 600
+    zloop_add 0
+    run_quiet "" bcachefs format -f						\
+	--label=ssd.ssd1 ${ktest_scratch_dev[0]}				\
+	--data_allowed=user --label=hdd.hdd1 --bucket_size=${zone_mb}M /dev/zloop0
+    mount_hdd
+    write_files 100
+    sync
+    (cd /mnt && sha256sum f* > /root/sums)
+    timeout 280 bcachefs device evacuate /dev/zloop0
+    (cd /mnt && sha256sum -c /root/sums)
+    umount /mnt
+    mount_hdd
+    (cd /mnt && sha256sum -c /root/sums)
+    check_fs
+    zloop_remove 0
+}
+
+# a zoned device added to a filesystem that has data, and its data moved to it
+test_device_add_zoned()
+{
+    set_watchdog 600
+    zloop_add 0
+    run_quiet "" bcachefs format -f --label=ssd.ssd1 ${ktest_scratch_dev[0]}
+    mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
+    write_files 80
+    sync
+    (cd /mnt && sha256sum f* > /root/sums)
+
+    # not as it is
+    assert_fails bcachefs device add /mnt /dev/zloop0
+    bcachefs device add --data_allowed=user --label=hdd.hdd1 --bucket_size=${zone_mb}M /mnt /dev/zloop0
+    zones_attr
+    check_zones_match 0
+    echo hdd > /sys/fs/bcachefs/*/options/background_target
+    echo hdd > /sys/fs/bcachefs/*/options/foreground_target
+    timeout 280 bcachefs reconcile wait /mnt || true
+    write_files 40 conv=notrunc
+    sync
+    zones_attr
+    (( $(zones_get empty) < nr_zones - 1 ))
+    (cd /mnt && sha256sum f* > /root/sums2)
+    umount /mnt
+    mount -t bcachefs ${ktest_scratch_dev[0]}:/dev/zloop0 /mnt
+    check_zones_match 0
+    (cd /mnt && sha256sum -c /root/sums2)
+    check_fs
+    zloop_remove 0
+}
+
+# nocow writes in place, which a zone doesn't take: it's a COW write
+test_nocow()
+{
+    set_watchdog 300
+    zloop_add 0
+    format_zoned_only --nocow
+    mount_hdd
+    mkdir /mnt/d
+    dd if=/dev/urandom of=/mnt/d/a bs=1M count=20 2>/dev/null
+    sync
+    dd if=/dev/urandom of=/mnt/d/a bs=4k count=100 seek=50 conv=notrunc 2>/dev/null
+    fallocate -l 64M /mnt/d/b
+    dd if=/dev/urandom of=/mnt/d/b bs=4k count=100 seek=500 conv=notrunc 2>/dev/null
+    sync
+    (cd /mnt/d && sha256sum a b > /root/sums)
+    umount /mnt
+    mount_hdd
+    (cd /mnt/d && sha256sum -c /root/sums)
+    check_fs
+    zloop_remove 0
+}
+
+# $@ run, and if it takes over 90s, what's stuck is dumped: the blocked tasks
+# and the btree transactions that hold the locks
+with_stall_dump()
+{
+    "$@" &
+    local pid=$! i
+    for i in $(seq 90); do
+	kill -0 $pid 2>/dev/null || { wait $pid; return; }
+	sleep 1
+    done
+    echo "STALLED: $*"
+    echo w > /proc/sysrq-trigger
+    echo l > /proc/sysrq-trigger
+    sleep 2
+    ps -eLo pid,stat,pcpu,wchan:32,comm | awk '$2 !~ /^S/ || $3 > 5'
+    for f in alloc_debug open_buckets open_buckets_partial; do
+	echo "== $f"; cat /sys/fs/bcachefs/*/$f 2>&1 | head -80
+    done
+    cat /sys/fs/bcachefs/*/dev-*/zones
+    for f in /sys/kernel/debug/bcachefs/*/btree_transactions; do
+	echo "== $f"; head -c 60000 $f
+    done
+    return 1
+}
+
+fail_bios()
+{
+    mountpoint -q /sys/kernel/debug || mount -t debugfs none /sys/kernel/debug
+    local f=/sys/kernel/debug/fail_make_request
+    echo 3  > $f/probability
+    echo 1  > $f/interval
+    echo -1 > $f/times
+    echo 0  > $f/verbose
+    echo $2 > /sys/block/$1/make-it-fail
+}
+
+# writes that fail - 3% of them: each failure retires a whole zone, and with no reset
+# yet a high rate uses up the device - three rounds of them, to a device holding one of two
+# replicas of the data: none of it is lost, and a zone that took a failure
+# isn't written again
+failures_run()
+{
+    local dev=$1 round
+
+    for round in 1 2 3; do
+	fail_bios $dev 1
+	with_stall_dump write_files 40
+	with_stall_dump sync || true
+	fail_bios $dev 0
+	with_stall_dump sync
+	echo "round $round done"
+    done
+
+    (cd /mnt && sha256sum f* > /root/sums)
+    umount /mnt
+}
+
+test_append_failures()
+{
+    set_watchdog 600
+    zloop_add 0
+    run_quiet "" bcachefs format -f --data_replicas=2				\
+	--label=ssd.ssd1 ${ktest_scratch_dev[0]}				\
+	--data_allowed=user --label=hdd.hdd1 --bucket_size=${zone_mb}M /dev/zloop0
+    mount_hdd
+
+    failures_run zloop0
+
+    mount_hdd
+    check_zones_match 0
+    (cd /mnt && sha256sum -c /root/sums)
+    bcachefs scrub /mnt
+    check_fs
+    zloop_remove 0
+}
+
+# the same, on an ordinary device: what failing writes do on their own
+test_failures_conventional()
+{
+    set_watchdog 600
+    run_quiet "" bcachefs format -f --data_replicas=2				\
+	--label=ssd.ssd1 ${ktest_scratch_dev[0]}				\
+	--data_allowed=user --label=hdd.hdd1 ${ktest_scratch_dev[1]}
+    mount -t bcachefs ${ktest_scratch_dev[0]}:${ktest_scratch_dev[1]} /mnt
+
+    failures_run $(basename ${ktest_scratch_dev[1]})
+
+    mount -t bcachefs ${ktest_scratch_dev[0]}:${ktest_scratch_dev[1]} /mnt
+    (cd /mnt && sha256sum -c /root/sums)
+    umount /mnt
+    bcachefs fsck -ny ${ktest_scratch_dev[0]}:${ktest_scratch_dev[1]}
+}
+
+# the zoned device and the ordinary one both fill, and that's an error - not
+# a wait that never ends
+test_full_device()
+{
+    set_watchdog 900
+    zloop_add 0
+    format_hdd
+    mount_hdd
+
+    local ret=0
+    timeout 600 dd if=/dev/zero of=/mnt/big bs=1M 2>&1 | tail -1 || ret=$?
+    echo "dd to a full filesystem: ${PIPESTATUS[0]} $ret"
+    sync
+    zones_attr
+    umount /mnt
+    mount_hdd
+    check_zones_match 0
+    ls -la /mnt
+    check_fs
+    zloop_remove 0
+}
+
+# with nothing to reset a zone yet, space freed isn't space the zoned device
+# has back - its zones stay as they were. Written once, deleted, written again:
+# the second spills to the ordinary device. When zones are reset, they're empty
+# again after the delete.
+test_full_then_deleted()
+{
+    set_watchdog 900
+    zloop_add 0
+    format_hdd
+    mount_hdd
+
+    dd if=/dev/zero of=/mnt/big bs=1M count=1500 2>/dev/null
+    sync
+    echo "written:"; zones_attr
+    rm /mnt/big
+    sync
+    sleep 3
+    echo "deleted:"; zones_attr
+    dd if=/dev/zero of=/mnt/again bs=1M count=1500 2>/dev/null
+    sync
+    echo "written again:"; zones_attr
+    umount /mnt
+    mount_hdd
+    check_zones_match 0
+    check_fs
+    zloop_remove 0
+}
+
+# probes: what happens where a zoned device isn't supported yet
+test_probe_erasure_code()
+{
+    set_watchdog 300
+    zloop_add 0
+    run_quiet "" bcachefs format -f --erasure_code --data_replicas=2 --metadata_replicas=2		\
+	${ktest_scratch_dev[0]} ${ktest_scratch_dev[1]}							\
+	--data_allowed=user --bucket_size=${zone_mb}M /dev/zloop0 || { echo "format refused"; zloop_remove 0; return 0; }
+    mount -t bcachefs ${ktest_scratch_dev[0]}:${ktest_scratch_dev[1]}:/dev/zloop0 /mnt || { echo "mount refused"; zloop_remove 0; return 0; }
+    write_files 30
+    sync
+    umount /mnt
+    zloop_remove 0
+}
+
+test_probe_data_allowed_runtime()
+{
+    set_watchdog 300
+    zloop_add 0
+    format_zoned_only
+    mount_hdd
+    echo journal,btree,user > /sys/fs/bcachefs/*/dev-1/data_allowed || echo "refused"
+    cat /sys/fs/bcachefs/*/dev-1/data_allowed
+    local i
+    for i in $(seq 1 3000); do echo $i > /mnt/m$i; done
+    write_files 30
+    sync
+    umount /mnt
     zloop_remove 0
 }
 
