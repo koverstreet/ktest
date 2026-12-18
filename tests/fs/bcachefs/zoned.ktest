@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+
+. $(dirname $(readlink -e ${BASH_SOURCE[0]}))/bcachefs-test-libs.sh
+
+require-kernel-config BLK_DEV_ZONED
+require-kernel-config BLK_DEV_ZONED_LOOP
+
+# Metadata and the journal go on this scratch device. The zoned device
+# holds user data only: a bucket in a sequential zone can't be either.
+config-scratch-devs 4G
+
+# 512 zones of 4M, the first conventional. 512 buckets is the fewest a
+# device has.
+zone_mb=4
+nr_zones=512
+zloop_dir=/var/local/zloop
+
+# zloop_add <id> [conv_zones]: /dev/zloop<id>
+zloop_add()
+{
+    local id=$1 conv=${2:-1}
+
+    # Fresh zones: remove a device left by a failed test, and its files.
+    echo "remove id=$id" > /dev/zloop-control 2> /dev/null || true
+    rm -rf $zloop_dir/$id
+    mkdir -p $zloop_dir/$id
+    echo "add id=$id,capacity_mb=$((zone_mb * nr_zones)),zone_size_mb=$zone_mb,conv_zones=$conv,base_dir=$zloop_dir" \
+	> /dev/zloop-control
+    udevadm settle || true
+}
+
+zloop_remove()
+{
+    echo "remove id=$1" > /dev/zloop-control
+}
+
+# A zone's write pointer, in bytes: zloop's zone file is that long.
+zloop_wp()
+{
+    stat -c %s $(printf "$zloop_dir/$1/seq-%06u" $2)
+}
+
+zones_attr()
+{
+    cat /sys/fs/bcachefs/*/dev-1/zones
+}
+
+# zones file line by key: print its number
+zones_get()
+{
+    zones_attr | awk -v k=$1 '$1 == k { print $2 }'
+}
+
+test_zones_attach()
+{
+    set_watchdog 120
+
+    zloop_add 0
+    run_quiet "" bcachefs format -f ${ktest_scratch_dev[0]}	\
+	--bucket_size=${zone_mb}M --data_allowed=user /dev/zloop0
+
+    mount -t bcachefs ${ktest_scratch_dev[0]}:/dev/zloop0 /mnt
+    zones_attr
+
+    # every zone but the conventional one is sequential, and empty
+    [[ $(zones_get sequential) = $((nr_zones - 1)) ]]
+    [[ $(zones_get empty)      = $((nr_zones - 1)) ]]
+    [[ $(zones_get nbuckets)   = $nr_zones ]]
+    umount /mnt
+
+    # the other device isn't zoned: it has none
+    mount -t bcachefs ${ktest_scratch_dev[0]}:/dev/zloop0 /mnt
+    [[ $(cat /sys/fs/bcachefs/*/dev-0/zones | awk '$1 == "sequential" { print $2 }') = 0 ]]
+    umount /mnt
+
+    zloop_remove 0
+}
+
+# A zone not empty at attach is not counted as empty. Attach reads the
+# device's state as it is.
+test_zones_not_empty()
+{
+    set_watchdog 120
+
+    zloop_add 0
+    run_quiet "" bcachefs format -f ${ktest_scratch_dev[0]}	\
+	--bucket_size=${zone_mb}M --data_allowed=user /dev/zloop0
+
+    # Write one block at the write pointer of three zones. That is what a
+    # crash after the write but before indexing leaves behind.
+    local z
+    for z in 5 7 100; do
+	dd if=/dev/urandom of=/dev/zloop0 bs=4k count=1 seek=$((z * zone_mb * 256)) oflag=direct
+	[[ $(zloop_wp 0 $z) = 4096 ]]
+    done
+
+    mount -t bcachefs ${ktest_scratch_dev[0]}:/dev/zloop0 /mnt
+    zones_attr
+    [[ $(zones_get sequential) = $((nr_zones - 1)) ]]
+    [[ $(zones_get empty)      = $((nr_zones - 4)) ]]
+    umount /mnt
+
+    zloop_remove 0
+}
+
+# A zoned device's superblocks go on conventional zones: two at the
+# start, and no backup at the end.
+test_zones_superblocks()
+{
+    set_watchdog 120
+
+    zloop_add 0
+    run_quiet "" bcachefs format -f ${ktest_scratch_dev[0]}	\
+	--bucket_size=${zone_mb}M --data_allowed=user /dev/zloop0
+
+    local nr=$(bcachefs show-super -l /dev/zloop0 | awk '/Nr superblocks/ { print $3 }')
+    echo "superblocks: $nr"
+    [[ $nr = 2 ]]
+
+    # the last zone, not written
+    [[ $(zloop_wp 0 $((nr_zones - 1))) = 0 ]]
+
+    zloop_remove 0
+}
+
+test_zones_format_refuses()
+{
+    set_watchdog 120
+
+    zloop_add 0
+
+    # a bucket size that isn't the zone size: bigger fails for want of buckets
+    assert_fails								\
+	bcachefs format -f ${ktest_scratch_dev[0]}				\
+	--bucket_size=8M --data_allowed=user /dev/zloop0
+    assert_fails_with "zones are"						\
+	bcachefs format -f ${ktest_scratch_dev[0]}				\
+	--bucket_size=1M --data_allowed=user /dev/zloop0
+    zloop_remove 0
+
+    # no conventional zone for the superblocks
+    zloop_add 0 0
+    assert_fails_with "sequential"						\
+	bcachefs format -f ${ktest_scratch_dev[0]}				\
+	--bucket_size=${zone_mb}M --data_allowed=user /dev/zloop0
+    zloop_remove 0
+}
+
+main "$@"
