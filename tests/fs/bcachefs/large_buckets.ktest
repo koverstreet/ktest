@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+
+. $(dirname $(readlink -e ${BASH_SOURCE[0]}))/bcachefs-test-libs.sh
+
+# A bucket over 16 bits of sectors, 32M and up, is the large_buckets
+# incompat feature. 512 buckets is the minimum for a device: 32M needs 16G,
+# 256M needs 128G.
+config-scratch-devs 24G
+config-scratch-devs 160G
+
+has_large_buckets()
+{
+    bcachefs show-super "$1" | grep -q 'Incompatible features in use:.*large_buckets'
+}
+
+test_incompat_is_only_for_large()
+{
+    set_watchdog 60
+
+    run_quiet "" bcachefs format -f --bucket_size=16M ${ktest_scratch_dev[0]}
+    assert_fails has_large_buckets ${ktest_scratch_dev[0]}
+
+    run_quiet "" bcachefs format -f --bucket_size=32M ${ktest_scratch_dev[0]}
+    has_large_buckets ${ktest_scratch_dev[0]}
+
+    # an older version can't be asked for a bucket it can't read
+    assert_fails_with "needs version" \
+	bcachefs format -f --bucket_size=32M --version=1.40 ${ktest_scratch_dev[0]}
+    assert_fails_with "cannot be larger" \
+	bcachefs format -f --bucket_size=3G ${ktest_scratch_dev[1]}
+}
+
+test_fio_32M()
+{
+    run_basic_fio_test --bucket_size=32M ${ktest_scratch_dev[0]}
+}
+
+test_fio_256M()
+{
+    run_basic_fio_test --bucket_size=256M ${ktest_scratch_dev[1]}
+}
+
+test_remount_data()
+{
+    set_watchdog 300
+
+    run_quiet "" bcachefs format -f --bucket_size=32M ${ktest_scratch_dev[0]}
+    mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
+
+    # more than a few buckets of it, from several files at once
+    for i in $(seq 0 3); do
+	dd if=/dev/urandom of=/mnt/f$i bs=1M count=150 &
+    done
+    wait
+    (cd /mnt && sha256sum f* > /root/sums)
+    rm /mnt/f1
+    sed -i /f1/d /root/sums
+    umount /mnt
+
+    mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
+    (cd /mnt && sha256sum -c /root/sums)
+    umount /mnt
+
+    bcachefs fsck -ny ${ktest_scratch_dev[0]}
+    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+}
+
+# the filesystem has small buckets, the device being added has large ones:
+# adding it is what makes the filesystem need large_buckets
+test_device_add()
+{
+    set_watchdog 300
+
+    run_quiet "" bcachefs format -f ${ktest_scratch_dev[0]}
+    assert_fails has_large_buckets ${ktest_scratch_dev[0]}
+
+    mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
+    bcachefs device add --bucket_size=256M /mnt ${ktest_scratch_dev[1]}
+
+    dd if=/dev/urandom of=/mnt/foo bs=1M count=600
+    sync
+    umount /mnt
+
+    has_large_buckets ${ktest_scratch_dev[0]}
+    bcachefs fsck -ny ${ktest_scratch_dev[0]}:${ktest_scratch_dev[1]}
+    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+}
+
+main "$@"
