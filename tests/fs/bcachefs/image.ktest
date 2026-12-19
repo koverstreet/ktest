@@ -185,6 +185,31 @@ test_build_encrypted()
     bcachefs fsck -ny ${ktest_scratch_dev[0]}
 }
 
+# Data compressed in userspace, read by the kernel, with each codec. Userspace's
+# lz4 and zlib allocate their own memory, so their workspace pools are zero
+# sized - and a pool of zero-sized elements counted as never made: the first
+# compressed write panicked using it (bcachefs-tools#1296).
+test_build_compressed()
+{
+    local src=/root/compressed-src c
+
+    rm -rf $src
+    mkdir -p $src
+    for size in 4096 262144 1048576; do
+	head -c $size /dev/urandom | base64 > $src/file-$size
+    done
+
+    for c in lz4 gzip zstd; do
+	bcachefs format -f --compression=$c --source=$src ${ktest_scratch_dev[0]}
+
+	mount -t bcachefs -o ro ${ktest_scratch_dev[0]} /mnt
+	verify_trees_equal $src /mnt
+	umount /mnt
+
+	bcachefs fsck -ny ${ktest_scratch_dev[0]}
+    done
+}
+
 # migrate from other filesystems in place:
 
 migrate_from_fs()
