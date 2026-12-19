@@ -1664,41 +1664,39 @@ test_journal_read_hole()
     set_watchdog 1200
 
     local dev=${ktest_scratch_dev[0]}
-    local holes=() buckets nr k
+    local buckets holes nr k b
 
-    journal_hole_setup "$dev"
-    journal_entries "$dev"
-    buckets=($(journal_unflushed_buckets))
-    nr=${#buckets[@]}
+    # each one alone, then the second and second to last together - counted
+    # in each setup's buckets, since how many a crash leaves varies
+    for ((k = 0; ; k++)); do
+        journal_hole_setup "$dev"
+        journal_entries "$dev"
+        buckets=($(journal_unflushed_buckets))
+        nr=${#buckets[@]}
 
-    if (( nr < 3 )); then
-        grep -E "replaying|unflushed" "$ktest_tmp/journal_list" || true
-        cat "$ktest_tmp/journal_entries"
-        echo "TEST BROKEN: only $nr buckets of unflushed entries"
-        return 1
-    fi
-
-    # each one alone, then the second and second to last together
-    for ((k = 0; k < nr; k++)); do
-        holes+=("$k")
-    done
-    holes+=("1 $((nr - 2))")
-
-    for h in "${holes[@]}"; do
-        echo "=== holes at unflushed bucket(s) $h of $nr"
-        if [[ $h != "${holes[0]}" ]]; then
-            journal_hole_setup "$dev"
-            journal_entries "$dev"
-            buckets=($(journal_unflushed_buckets))
+        if (( nr < 3 )); then
+            grep -E "replaying|unflushed" "$ktest_tmp/journal_list" || true
+            cat "$ktest_tmp/journal_entries"
+            echo "TEST BROKEN: only $nr buckets of unflushed entries"
+            return 1
         fi
 
-        for k in $h; do
-            journal_zero_bucket "$dev" "${buckets[$k]:-}"
+        if (( k < nr )); then
+            holes=($k)
+        else
+            holes=(1 $((nr - 2)))
+        fi
+
+        echo "=== holes at unflushed bucket(s) ${holes[*]} of $nr"
+        for b in "${holes[@]}"; do
+            journal_zero_bucket "$dev" "${buckets[$b]}"
         done
 
         mount -t bcachefs "$dev" /mnt
         grep -qx durable /mnt/marker
         umount /mnt
+
+        (( k < nr )) || break
     done
 
     bcachefs_test_end_checks "$dev"
