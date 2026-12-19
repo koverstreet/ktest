@@ -24,7 +24,6 @@ if [[ ! -v NO_BCACHEFS_DEBUG ]]; then
     require-kernel-config BCACHEFS_DEBUG
     require-kernel-config BCACHEFS_LOCK_TIME_STATS
     require-kernel-config BCACHEFS_NO_LATENCY_ACCT=n
-    require-kernel-config BCACHEFS_TRANS_KMALLOC_TRACE
     # Plumb BCACHEFS_DEBUG into the DKMS module build: bcachefs's fs/Makefile
     # picks this up as a make var (inherited from env) and emits
     # -DCONFIG_BCACHEFS_DEBUG=1 for the module compile. The kernel config
