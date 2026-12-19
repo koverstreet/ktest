@@ -314,6 +314,10 @@ bcachefs_mem_in_use()
     # We get spurious leaks from readpage_bio_extend; the pagecache likes to
     # hold onto folios way longer than it should
 
+    # allocinfo marks a tag "accurate:no" once its counts may be off - not
+    # another site: it's the same one as its baseline's, without the mark,
+    # and without the trailing space its lines end with.
+    #
     # What's grown past bcachefs_mem_baseline()'s: module lifetime allocations
     # - the rcu_free workqueue, made by every Workqueue::new()'s call site -
     # aren't leaks, and nothing but the baseline tells them apart
@@ -325,7 +329,7 @@ bcachefs_mem_in_use()
 	grep -v "func:\[util::rcu_pending::Seq\]"|
 	grep -v "func:readpage_bio_extend"|
 	awk -v base="$base" '
-	     function site(l) { sub(/^ *[0-9]+ +[0-9]+ +/, "", l); return l }
+	     function site(l) { sub(/^ *[0-9]+ +[0-9]+ +/, "", l); sub(/ accurate:no *$/, "", l); sub(/ +$/, "", l); return l }
 	     FILENAME == base { was[site($0)] = $1; next }
 	     $1 > was[site($0)] + 0 { print; found = 1 }
 	     END { exit !found }' "$base" -
