@@ -411,24 +411,25 @@ noio_unfailable_records()
 test_noio_unfailable()
 {
     local f=/sys/kernel/debug/bcachefs/noio_unfailable
+    local record=/sys/module/bcachefs/parameters/noio_unfailable_record
 
-    if [[ ! -r $f ]]; then
-	echo "no $f: not a debug build"
-	return 1
-    fi
+    [[ -r $f && -w $record ]] || ktest_skip "no $f - needs CONFIG_BCACHEFS_DEBUG"
 
     run_quiet "" bcachefs format -f --discard ${ktest_scratch_dev[0]}
     mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
     noio_closure_setup
     noio_unfailable_records > /tmp/noio-before
 
+    echo Y > $record
     noio_closure_workload
+    echo N > $record
 
     noio_unfailable_records > /tmp/noio-after
     umount /mnt
 
-    # what the workload added: a stack's count grown, or new
-    awk -F '\t' 'NR == FNR { was[$2] = $1; next }
+    # what the workload added: a stack's count grown, or new - by file name,
+    # as the baseline is empty when nothing's recorded before the workload
+    awk -F '\t' 'FILENAME == ARGV[1] { was[$2] = $1; next }
 		  $1 > was[$2] + 0 { print $1 - was[$2] "\t" $2; found = 1 }
 		  END { exit !found }' /tmp/noio-before /tmp/noio-after > /tmp/noio-new || true
     local first
@@ -441,17 +442,15 @@ test_noio_unfailable()
     fi
 }
 
-# Allocations that may fail - __GFP_NORETRY's - failed one in ten (the debug
-# build's fail_fast_alloc_ratio): the reserve or wait behind each runs, and
+# Allocations that may fail - all but those the page allocator retries until
+# it has them, and NOFAIL's - failed one in ten (the debug build's
+# fail_fast_alloc_ratio): the reserve or wait behind each runs, and
 # the filesystem comes out of the workload as it went in.
 test_fail_fast_injection()
 {
     local ratio=/sys/module/bcachefs/parameters/fail_fast_alloc_ratio
 
-    if [[ ! -w $ratio ]]; then
-	echo "no $ratio: not a debug build"
-	return 1
-    fi
+    [[ -w $ratio ]] || ktest_skip "no $ratio - needs CONFIG_BCACHEFS_DEBUG"
 
     run_quiet "" bcachefs format -f --discard ${ktest_scratch_dev[0]}
     mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
