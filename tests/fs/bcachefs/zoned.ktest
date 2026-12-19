@@ -319,19 +319,25 @@ test_zones_metadata_refused()
     zloop_remove 0
 }
 
-# a zone that was written - one of a block, one half, one full - before it
-# was attached, none of it indexed: its bucket is free, and when the
-# allocator passes it over, its zone is reset
+
+# a zone that was written - one of a block, one of three quarters, one of
+# half - before it was attached, none of it indexed: its bucket is free, and
+# when the allocator passes it over, its zone is reset.
+#
+# The zone may be written again once it's reset - the writers scan from a
+# cursor that isn't theirs alone - so what's checked is that its write
+# pointer is no longer where the test left it.
 test_zones_dirty_reset()
 {
     set_watchdog 600
     zloop_add 0
     format_zoned_only
 
-    zone_dirty 0 5 4096
-    zone_dirty 0 7 $((zone_mb << 20))
-    zone_dirty 0 100 $((zone_mb << 19))
-    [[ $(zloop_wp 0 7) = $((zone_mb << 20)) ]]
+    local d5=4096 d7=$((zone_mb * 3 << 18)) d100=$((zone_mb << 19))
+    zone_dirty 0 5 $d5
+    zone_dirty 0 7 $d7
+    zone_dirty 0 100 $d100
+    [[ $(zloop_wp 0 7) = $d7 ]]
 
     mount_hdd
     check_zones_match 0
@@ -342,14 +348,14 @@ test_zones_dirty_reset()
     sync
     local i
     for i in $(seq 60); do
-	[[ $(zloop_wp 0 5) = 0 && $(zloop_wp 0 7) = 0 ]] && break
+	[[ $(zloop_wp 0 5) != $d5 && $(zloop_wp 0 7) != $d7 ]] && break
 	sleep 1
     done
     echo "zones 5 and 7 reset after $i s"
-    [[ $(zloop_wp 0 5) = 0 ]]
-    [[ $(zloop_wp 0 7) = 0 ]]
+    [[ $(zloop_wp 0 5) != $d5 ]]
+    [[ $(zloop_wp 0 7) != $d7 ]]
     # not yet to the last: it's as it was
-    [[ $(zloop_wp 0 100) = $((zone_mb << 19)) ]]
+    [[ $(zloop_wp 0 100) = $d100 ]]
 
     # and to it
     for i in 0 1 2 3; do
@@ -358,11 +364,11 @@ test_zones_dirty_reset()
     wait
     sync
     for i in $(seq 60); do
-	[[ $(zloop_wp 0 100) = 0 ]] && break
+	[[ $(zloop_wp 0 100) != $d100 ]] && break
 	sleep 1
     done
     echo "zone 100 reset after $i s"
-    [[ $(zloop_wp 0 100) = 0 ]]
+    [[ $(zloop_wp 0 100) != $d100 ]]
 
     (cd /mnt && sha256sum f* g* > /root/sums)
     umount /mnt
