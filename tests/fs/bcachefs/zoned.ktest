@@ -794,4 +794,89 @@ test_probe_data_allowed_runtime()
     zloop_remove 0
 }
 
+# Copygc evacuates a fragmented sequential bucket: its live extents are
+# appended elsewhere, the emptied zone is reset and comes back empty.
+test_copygc_zoned()
+{
+    set_watchdog 600
+    zloop_add 0
+    format_zoned_only
+    mount_hdd
+
+    dd if=/dev/urandom of=/mnt/big bs=1M count=256 2>/dev/null
+    # Punch every other MiB: every zone is half live, half hole.
+    local off
+    for off in $(seq 1 2 255); do
+	fallocate --punch-hole --keep-size --offset=$((off << 20)) --length=1048576 /mnt/big
+    done
+    sync
+    (cd /mnt && sha256sum big > /root/sums)
+
+    local trigger=$(echo /sys/fs/bcachefs/*/internal/trigger_copygc)
+    [[ -w $trigger ]] || { echo "no trigger_copygc sysfs knob at $trigger"; return 1; }
+    echo 1 > "$trigger"
+
+    local counter=$(echo /sys/fs/bcachefs/*/counters/evacuate_bucket)
+    [[ -r $counter ]] || { echo "no evacuate_bucket counter at $counter"; return 1; }
+    local t moved=0
+    for t in $(seq 120); do
+	moved=$(awk '/since mount/ {print $3}' "$counter")
+	(( moved > 0 )) && break
+	sleep 1
+    done
+    (( moved > 0 )) || { echo "copygc never evacuated a bucket"; return 1; }
+    echo "copygc evacuated $moved buckets"
+
+    # Emptied zones are reset as copygc frees them: the empty count comes
+    # back up (the 128M of survivors take ~32 of 511 sequential zones).
+    for t in $(seq 120); do
+	sync
+	(( $(zones_get empty) > 400 )) && break
+	sleep 1
+    done
+    zones_attr
+    (( $(zones_get empty) > 400 )) || { echo "emptied zones not reset: $(zones_get empty) empty"; return 1; }
+
+    (cd /mnt && sha256sum -c /root/sums)
+    umount /mnt
+    mount_hdd
+    check_zones_match 0
+    (cd /mnt && sha256sum -c /root/sums)
+    check_fs
+    zloop_remove 0
+}
+
+# Two zoned devices with different zone sizes, replicas on both.
+test_zones_mixed_sizes()
+{
+    set_watchdog 600
+    zloop_add 0
+    local save_mb=$zone_mb
+    zone_mb=16
+    zloop_add 1 10
+    zone_mb=$save_mb
+
+    run_quiet "" bcachefs format -f --data_replicas=2				\
+	--data_allowed=journal,btree --label=ssd.ssd1 ${ktest_scratch_dev[0]}	\
+	--data_allowed=user --label=hdd.hdd1 --bucket_size=${zone_mb}M /dev/zloop0 \
+	--data_allowed=user --label=hdd.hdd2 --bucket_size=16M /dev/zloop1
+    mount -t bcachefs ${ktest_scratch_dev[0]}:/dev/zloop0:/dev/zloop1 /mnt
+
+    write_files 40
+    dd if=/dev/urandom of=/mnt/small bs=4k count=3 2>/dev/null
+    sync
+    (cd /mnt && sha256sum f* small > /root/sums)
+
+    umount /mnt
+    mount -t bcachefs ${ktest_scratch_dev[0]}:/dev/zloop0:/dev/zloop1 /mnt
+    check_zones_match 0 1
+    check_zones_match 1 2
+    bcachefs scrub /mnt
+    (cd /mnt && sha256sum -c /root/sums)
+    umount /mnt
+    bcachefs fsck -ny ${ktest_scratch_dev[0]}:/dev/zloop0:/dev/zloop1
+    zloop_remove 0
+    zloop_remove 1
+}
+
 main "$@"
