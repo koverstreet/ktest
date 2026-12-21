@@ -61,14 +61,6 @@ zloop_empty()
     find $zloop_dir/$1 -name 'seq-*' -size 0 | wc -l
 }
 
-# right after attach, bcachefs's empty zones are the device's
-check_zones_match()
-{
-    local id=$1 dev=${2:-1}
-    [[ $(zones_get empty $dev) = $(zloop_empty $id) ]] ||
-	{ echo "bcachefs says $(zones_get empty $dev) empty, the device $(zloop_empty $id)"; return 1; }
-}
-
 # write $3 bytes at the start of zone $2 of /dev/zloop$1: as a crash after
 # a write, before it was indexed, leaves it
 zone_dirty()
@@ -87,9 +79,8 @@ test_zones_attach()
     mount -t bcachefs ${ktest_scratch_dev[0]}:/dev/zloop0 /mnt
     zones_attr
 
-    # every zone but the conventional one is sequential, and empty
+    # every zone but the conventional one is sequential
     [[ $(zones_get sequential) = $((nr_zones - 1)) ]]
-    [[ $(zones_get empty)      = $((nr_zones - 1)) ]]
     [[ $(zones_get nbuckets)   = $nr_zones ]]
     umount /mnt
 
@@ -101,8 +92,9 @@ test_zones_attach()
     zloop_remove 0
 }
 
-# A zone not empty at attach is not counted as empty. Attach reads the
-# device's state as it is.
+# Zones written but not indexed at attach - what a crash after the write,
+# before the index update, leaves - are free buckets like any other: a
+# bucket's zone is reset before it's written, if it needs it.
 test_zones_not_empty()
 {
     set_watchdog 120
@@ -122,8 +114,14 @@ test_zones_not_empty()
     mount -t bcachefs ${ktest_scratch_dev[0]}:/dev/zloop0 /mnt
     zones_attr
     [[ $(zones_get sequential) = $((nr_zones - 1)) ]]
-    [[ $(zones_get empty)      = $((nr_zones - 4)) ]]
+    write_files 30
+    (cd /mnt && sha256sum f* > /root/sums)
     umount /mnt
+
+    mount -t bcachefs ${ktest_scratch_dev[0]}:/dev/zloop0 /mnt
+    (cd /mnt && sha256sum -c /root/sums)
+    umount /mnt
+    bcachefs fsck -ny ${ktest_scratch_dev[0]}:/dev/zloop0
 
     zloop_remove 0
 }
@@ -229,7 +227,7 @@ append_roundtrip()
     zones_attr
 
     # it went to the zoned device, and into zones that are no longer empty
-    local empty=$(zones_get empty)
+    local empty=$(zloop_empty 0)
     echo "empty zones: $empty"
     (( empty < nr_zones - 1 - 90 ))
 
@@ -295,7 +293,6 @@ test_zones_short_last_zone()
     zones_attr
     [[ $(zones_get nbuckets) = $nr_zones ]]
     [[ $(zones_get sequential) = $((nr_zones - 1)) ]]
-    check_zones_match 0
     write_files 50
     sync
     check_fs
@@ -340,8 +337,7 @@ test_zones_dirty_reset()
     [[ $(zloop_wp 0 7) = $d7 ]]
 
     mount_hdd
-    check_zones_match 0
-    [[ $(zones_get empty) = $((nr_zones - 4)) ]]
+    [[ $(zloop_empty 0) = $((nr_zones - 4)) ]]
 
     # the allocator gets past the first of them, a few zones in
     write_files 30
@@ -373,7 +369,6 @@ test_zones_dirty_reset()
     (cd /mnt && sha256sum f* g* > /root/sums)
     umount /mnt
     mount_hdd
-    check_zones_match 0
     (cd /mnt && sha256sum -c /root/sums)
     check_fs
     zloop_remove 0
@@ -391,17 +386,15 @@ test_zones_all_dirty()
     done
     format_zoned_only
     mount_hdd
-    check_zones_match 0
-    [[ $(zones_get empty) = 0 ]]
+    [[ $(zloop_empty 0) = 0 ]]
 
     timeout 200 dd if=/dev/urandom of=/mnt/f bs=1M count=200 2>&1 | tail -1 || true
     [[ $(stat -c %s /mnt/f) = $((200 << 20)) ]]
     timeout 200 sync
-    echo "written: $(zones_get empty) empty"
+    echo "written: $(zloop_empty 0) empty"
     sha256sum /mnt/f > /root/sums
     umount /mnt
     mount_hdd
-    check_zones_match 0
     sha256sum -c /root/sums
     check_fs
     zloop_remove 0
@@ -425,7 +418,6 @@ test_zones_after_crash()
     umount /mnt
 
     mount_hdd
-    check_zones_match 0
     sha256sum -c /root/sums
     # and writable: past the zones that crash left written
     dd if=/dev/urandom of=/mnt/after bs=1M count=100 2>/dev/null
@@ -449,7 +441,6 @@ test_append_mixed_replicas()
     bcachefs scrub /mnt
     umount /mnt
     mount_hdd
-    check_zones_match 0
     (cd /mnt && sha256sum -c /root/sums)
     bcachefs scrub /mnt
     check_fs
@@ -475,8 +466,6 @@ test_append_two_zoned()
     bcachefs scrub /mnt
     umount /mnt
     mount -t bcachefs ${ktest_scratch_dev[0]}:/dev/zloop0:/dev/zloop1 /mnt
-    check_zones_match 0 1
-    check_zones_match 1 2
     (cd /mnt && sha256sum -c /root/sums)
     bcachefs scrub /mnt
     umount /mnt
@@ -509,12 +498,11 @@ moves_run()
     sync
     zones_attr
     # it moved: zones were written
-    (( $(zones_get empty) < nr_zones - 1 - 20 ))
+    (( $(zloop_empty 0) < nr_zones - 1 - 20 ))
     (cd /mnt && sha256sum -c /root/sums)
 
     umount /mnt
     mount_hdd
-    check_zones_match 0
     (cd /mnt && sha256sum -c /root/sums)
     bcachefs scrub /mnt
     check_fs
@@ -578,18 +566,16 @@ test_device_add_zoned()
     assert_fails bcachefs device add /mnt /dev/zloop0
     bcachefs device add --data_allowed=user --label=hdd.hdd1 --bucket_size=${zone_mb}M /mnt /dev/zloop0
     zones_attr
-    check_zones_match 0
     echo hdd > /sys/fs/bcachefs/*/options/background_target
     echo hdd > /sys/fs/bcachefs/*/options/foreground_target
     timeout 280 bcachefs reconcile wait /mnt || true
     write_files 40 conv=notrunc
     sync
     zones_attr
-    (( $(zones_get empty) < nr_zones - 1 ))
+    (( $(zloop_empty 0) < nr_zones - 1 ))
     (cd /mnt && sha256sum f* > /root/sums2)
     umount /mnt
     mount -t bcachefs ${ktest_scratch_dev[0]}:/dev/zloop0 /mnt
-    check_zones_match 0
     (cd /mnt && sha256sum -c /root/sums2)
     check_fs
     zloop_remove 0
@@ -686,7 +672,6 @@ test_append_failures()
     failures_run zloop0
 
     mount_hdd
-    check_zones_match 0
     (cd /mnt && sha256sum -c /root/sums)
     bcachefs scrub /mnt
     check_fs
@@ -726,7 +711,6 @@ test_full_device()
     zones_attr
     umount /mnt
     mount_hdd
-    check_zones_match 0
     ls -la /mnt
     check_fs
     zloop_remove 0
@@ -744,7 +728,7 @@ test_full_then_deleted()
 
     dd if=/dev/zero of=/mnt/big bs=1M count=1500 2>/dev/null
     sync
-    echo "written: $(zones_get empty) empty"
+    echo "written: $(zloop_empty 0) empty"
     rm /mnt/big
     sync
 
@@ -753,12 +737,10 @@ test_full_then_deleted()
     [[ $(stat -c %s /mnt/again) = $((1500 << 20)) ]]
     # written out, which needs its zones empty
     timeout 300 sync
-    echo "written again: $(zones_get empty) empty"
-    (( $(zones_get empty) < 150 ))
-    check_zones_match 0
+    echo "written again: $(zloop_empty 0) empty"
+    (( $(zloop_empty 0) < 150 ))
     umount /mnt
     mount_hdd
-    check_zones_match 0
     check_fs
     zloop_remove 0
 }
@@ -831,16 +813,15 @@ test_copygc_zoned()
     # back up (the 128M of survivors take ~32 of 511 sequential zones).
     for t in $(seq 120); do
 	sync
-	(( $(zones_get empty) > 400 )) && break
+	(( $(zloop_empty 0) > 400 )) && break
 	sleep 1
     done
     zones_attr
-    (( $(zones_get empty) > 400 )) || { echo "emptied zones not reset: $(zones_get empty) empty"; return 1; }
+    (( $(zloop_empty 0) > 400 )) || { echo "emptied zones not reset: $(zloop_empty 0) empty"; return 1; }
 
     (cd /mnt && sha256sum -c /root/sums)
     umount /mnt
     mount_hdd
-    check_zones_match 0
     (cd /mnt && sha256sum -c /root/sums)
     check_fs
     zloop_remove 0
@@ -869,8 +850,6 @@ test_zones_mixed_sizes()
 
     umount /mnt
     mount -t bcachefs ${ktest_scratch_dev[0]}:/dev/zloop0:/dev/zloop1 /mnt
-    check_zones_match 0 1
-    check_zones_match 1 2
     bcachefs scrub /mnt
     (cd /mnt && sha256sum -c /root/sums)
     umount /mnt
