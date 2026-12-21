@@ -306,7 +306,7 @@ test_inode_opts_flag_wrong()
     umount /mnt
 
     local bit=$(( 1 << ${INODE_FLAG[has_inode_opts]} ))
-    kvdb_rw -c "update inodes 0:$g:U32_MAX opts.compression=2"
+    kvdb_rw -c "update inodes 0:$g:U32_MAX io_opts.compression=2"
     local f_flags=$(kvdb -c "get -r inodes 0:$f:U32_MAX bi_flags" | tail -1)
     local g_flags=$(kvdb -c "get -r inodes 0:$g:U32_MAX bi_flags" | tail -1)
     kvdb_rw -c "update -r inodes 0:$f:U32_MAX bi_flags=$(( f_flags | bit ))" \
@@ -319,7 +319,7 @@ test_inode_opts_flag_wrong()
 
     [[ $(inode_flag $f has_inode_opts) == 0 ]]
     [[ $(inode_flag $g has_inode_opts) == 1 ]]
-    [[ $(inode_field $g opts.compression) == 2 ]]
+    [[ $(inode_field $g io_opts.compression) == 2 ]]
 }
 
 # bi_journal_seq past the journal: reset to the current sequence number. The
@@ -1484,9 +1484,12 @@ snapshot_chain()
 # re-drive has to adopt the reattach dirent it already made, and skip the
 # versions already fixed. Every snapshot still sees its own f, through the
 # one lost+found entry.
+#
+# The chain is sized past commit_lazy_if_full()'s threshold, a quarter of
+# BTREE_TRANS_MEM_MAX: 120 versions for 64K, 480 for 256K.
 test_reattach_partial_commit()
 {
-    local n=120
+    local n=480
     snapshot_chain $n
 
     local d=$(dirent_pos f)
