@@ -408,6 +408,10 @@ require-kernel-config PANIC_TIMEOUT=0
 
 # Syzbot:
 require-kernel-config BLK_DEV_LOOP
+
+# Zoned devices, and zloop to make them: bcachefs's zoned.ktest
+require-kernel-config BLK_DEV_ZONED
+require-kernel-config BLK_DEV_ZONED_LOOP
 require-kernel-config FAULT_INJECTION
 require-kernel-config FAILSLAB
 require-kernel-config FAIL_PAGE_ALLOC
