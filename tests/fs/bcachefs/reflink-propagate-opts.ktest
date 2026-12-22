@@ -10,6 +10,9 @@
 #   the destination's data_replicas=3 records replicas=3 on the shared data.
 # test_reflink_setattr_keeps_shared_opts: a setattr on one of two clones in
 #   a data_replicas=1 directory leaves the shared data at replicas=1.
+# test_reflink_nocow_clone_encrypted: on an encrypted filesystem, nocow set
+#   on a reflinked copy of a nocow file - what cp -a does - leaves both
+#   readable (tools#1305: both failed their checksums).
 
 # shellcheck source=tests/fs/bcachefs/bcachefs-test-libs.sh
 . "$(dirname "$(readlink -e "${BASH_SOURCE[0]}")")/bcachefs-test-libs.sh"
@@ -74,6 +77,32 @@ test_reflink_setattr_keeps_shared_opts()
     bcachefs set-file-option --background_compression=lz4 /mnt/src/g
     timeout 60 bcachefs reconcile wait /mnt
     rpo_check_shared 1
+}
+
+test_reflink_nocow_clone_encrypted()
+{
+    set_watchdog 120
+
+    local devs=("${ktest_scratch_dev[@]}")
+    run_quiet "" bcachefs format -f --encrypted --no_passphrase "${devs[@]}"
+    mount -t bcachefs "$(join_by : "${devs[@]}")" /mnt
+
+    mkdir /mnt/src
+    bcachefs set-file-option --compression=none --background_compression=none /mnt/src
+    touch /mnt/src/f
+    setfattr -n bcachefs.nocow -v 1 /mnt/src/f
+    dd if=/dev/urandom of=/mnt/src/f bs=1M count=8
+    sync
+
+    cp --reflink=always /mnt/src/f /mnt/src/g
+    setfattr -n bcachefs.nocow -v 1 /mnt/src/g
+    timeout 60 bcachefs reconcile wait /mnt
+    sync
+    echo 1 > /proc/sys/vm/drop_caches
+
+    cat /mnt/src/f /mnt/src/g > /dev/null
+    umount /mnt
+    bcachefs_test_end_checks "${devs[0]}"
 }
 
 main "$@"
