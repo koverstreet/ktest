@@ -1,0 +1,226 @@
+#!/usr/bin/env bash
+#
+# Accounting keys that go to zero are deleted, once journal replay is past
+# their version. Nothing else notices if they aren't - the btree just grows -
+# and nothing checks inum accounting, so a delete that loses a delta is just as
+# silent.
+#
+# test_accounting_zeroed_deleted: zeroed keys go while mounted, as journal
+# writes move last_seq_ondisk past them, and none are left after a clean
+# unmount. On an idle filesystem they wait for the next journal write.
+#
+# test_accounting_zeroed_fsck: a crash loses the in-memory list of zeroed
+# keys; fsck's delete_zeroed_accounting pass finds them in the btree.
+#
+# test_accounting_zeroed_crash: crashes while keys zero, get deleted and go
+# nonzero again. Snapshot accounting is in memory, so fsck checks it; inum
+# accounting isn't, so each round empties the filesystem after the crash, and
+# then every inum key must be zero. A delta replayed onto a key that was
+# deleted too soon, or deleted by a replayed delete, leaves one nonzero.
+#
+# Inum key counts come from "bcachefs list" of the unmounted device, or debugfs
+# while mounted; an inum key's counters are the fields after "inum".
+
+# shellcheck source=tests/fs/bcachefs/bcachefs-test-libs.sh
+# shellcheck disable=SC1091
+. "$(dirname "$(readlink -e "${BASH_SOURCE[0]}")")/bcachefs-test-libs.sh"
+
+config-scratch-devs 8G
+config-timeout 1800
+
+dev()
+{
+    echo "${ktest_scratch_dev[0]}"
+}
+
+inum_keys()
+{
+    grep " inum " || true
+}
+
+count_zero()
+{
+    awk '{ for (i = 1; i < NF; i++) if ($i == "inum") { for (j = i + 1; j <= NF; j++) if ($j != 0) next; n++; next } }
+	 END { print n + 0 }'
+}
+
+nonzero_inum_keys()
+{
+    bcachefs list -b accounting "$(dev)" 2>/dev/null | inum_keys |
+	awk '{ for (i = 1; i < NF; i++) if ($i == "inum") { for (j = i + 1; j <= NF; j++) if ($j != 0) { print; next } } }'
+}
+
+nr_inum_keys()
+{
+    bcachefs list -b accounting "$(dev)" 2>/dev/null | inum_keys | wc -l
+}
+
+zero_inum_keys()
+{
+    bcachefs list -b accounting "$(dev)" 2>/dev/null | inum_keys | count_zero
+}
+
+zero_inum_keys_mounted()
+{
+    cat /sys/kernel/debug/bcachefs/*/btrees/accounting/keys | inum_keys | count_zero
+}
+
+make_files()
+{
+    mkdir -p /mnt/d
+    for i in $(seq 1 "$1"); do
+	dd if=/dev/zero of="/mnt/d/$i" bs=64k count=1 status=none
+    done
+    sync
+}
+
+test_accounting_zeroed_deleted()
+{
+    run_quiet "" bcachefs format -f "$(dev)"
+    mount -t bcachefs "$(dev)" /mnt
+
+    make_files 2000
+    rm -rf /mnt/d
+    sync
+
+    local left
+    for i in $(seq 1 30); do
+	left=$(zero_inum_keys_mounted)
+	(( left == 0 )) && break
+	sleep 1
+	touch /mnt/tick
+	sync
+    done
+    echo "zero inum keys while mounted: $left"
+    (( left == 0 ))
+
+    make_files 2000
+    rm -rf /mnt/d
+    umount /mnt
+
+    left=$(zero_inum_keys)
+    echo "zero inum keys after unmount: $left"
+    (( left == 0 ))
+
+    bcachefs fsck -ny "$(dev)"
+}
+
+test_accounting_zeroed_fsck()
+{
+    run_quiet "" bcachefs format -f "$(dev)"
+    mount -t bcachefs "$(dev)" /mnt
+
+    make_files 2000
+    umount /mnt
+    mount -t bcachefs "$(dev)" /mnt
+    rm -rf /mnt/d
+    sync
+    echo 1 > /sys/fs/bcachefs/*/internal/trigger_emergency_read_only
+    umount /mnt
+
+    mount -t bcachefs "$(dev)" /mnt
+    umount /mnt
+
+    local left
+    left=$(zero_inum_keys)
+    echo "zero inum keys after the crash: $left"
+    if (( left < 2000 )); then
+	echo "TEST BROKEN: the crash left no zeroed keys for fsck"
+	false
+    fi
+
+    bcachefs fsck -y "$(dev)"
+
+    left=$(zero_inum_keys)
+    echo "zero inum keys after fsck: $left"
+    (( left == 0 ))
+
+    bcachefs fsck -ny "$(dev)"
+}
+
+churn()
+{
+    local n=0
+    while [[ ! -e /tmp/stop ]]; do
+	mkdir -p "/mnt/churn/$n"
+	for i in $(seq 1 50); do
+	    dd if=/dev/urandom of="/mnt/churn/$n/$i" bs=4k count=$((RANDOM % 16 + 1)) status=none
+	done
+	rm -rf "/mnt/churn/$n"
+	n=$((n + 1))
+    done
+}
+
+flap()
+{
+    mkdir -p /mnt/flap
+    while [[ ! -e /tmp/stop ]]; do
+	for i in 1 2 3 4; do
+	    truncate -s 0 "/mnt/flap/$i"
+	    dd if=/dev/urandom of="/mnt/flap/$i" bs=4k count=8 status=none conv=notrunc
+	done
+    done
+}
+
+snapshots()
+{
+    bcachefs subvolume create /mnt/sv
+    local n=0
+    while [[ ! -e /tmp/stop ]]; do
+	dd if=/dev/urandom of=/mnt/sv/f bs=4k count=16 status=none
+	bcachefs subvolume snapshot /mnt/sv "/mnt/snap.$n"
+	dd if=/dev/urandom of="/mnt/snap.$n/g" bs=4k count=8 status=none
+	bcachefs subvolume delete "/mnt/snap.$n"
+	n=$((n + 1))
+    done
+}
+
+test_accounting_zeroed_crash()
+{
+    run_quiet "" bcachefs format -f "$(dev)"
+
+    for round in $(seq 1 8); do
+	mount -t bcachefs "$(dev)" /mnt
+
+	rm -f /tmp/stop
+	churn & local c=$!
+	flap & local f=$!
+	snapshots & local s=$!
+
+	sleep $((RANDOM % 10 + 5))
+	echo 1 > /sys/fs/bcachefs/*/internal/trigger_emergency_read_only
+	touch /tmp/stop
+	wait $c $f $s 2>/dev/null || true
+	umount /mnt
+
+	bcachefs fsck -ny "$(dev)"
+
+	mount -t bcachefs "$(dev)" /mnt
+	rm -rf /mnt/churn /mnt/flap
+	for d in /mnt/snap.*; do
+	    [[ -e $d ]] && bcachefs subvolume delete "$d"
+	done
+	[[ -e /mnt/sv ]] && bcachefs subvolume delete /mnt/sv
+	umount /mnt
+
+	mount -t bcachefs -o recovery_passes=delete_dead_snapshots "$(dev)" /mnt
+	umount /mnt
+
+	local bad
+	bad=$(nonzero_inum_keys)
+	if [[ -n $bad ]]; then
+	    echo "round $round: inum keys nonzero on an empty filesystem:"
+	    echo "$bad" | head -20
+	    false
+	fi
+	echo "round $round: $(nr_inum_keys) inum keys, all zero"
+    done
+
+    bcachefs fsck -y "$(dev)"
+    local left
+    left=$(nr_inum_keys)
+    echo "inum keys left after fsck: $left"
+    (( left == 0 ))
+}
+
+main "$@"
