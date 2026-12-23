@@ -65,10 +65,7 @@ test_readdir_stateless()
 	}
     '
 
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 main "$@"

@@ -60,9 +60,7 @@ test_nocow_srcu_wait()
 	return 1
     fi
 
-    umount /mnt
-    bcachefs fsck -ny "$dev"
-    bcachefs_test_end_checks "$dev"
+    bcachefs_umount_and_check "$dev"
 }
 
 main "$@"

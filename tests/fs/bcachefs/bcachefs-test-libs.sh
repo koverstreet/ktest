@@ -786,6 +786,52 @@ bcachefs_test_end_checks()
     check_bcachefs_counters "${ratio[@]}" "$@"
 }
 
+# bcachefs_save_stats: what each mounted filesystem knows that its superblock
+# doesn't keep, so it's gone at unmount - per transaction, the most paths and
+# memory it took and the paths at its most, its durations and lock times; the
+# time stats; the counters since mount. Saved in the subtest's output dir, the
+# CI dashboard's "output directory", as stats/<n>/, n counting saves: debugfs's
+# under the filesystem's debugfs name, sysfs's under its UUID.
+bcachefs_save_stats()
+{
+    local out=${ktest_test_output:-/tmp}/stats d
+
+    mkdir -p "$out"
+    out=$out/$(ls "$out" | wc -l)
+
+    for d in /sys/kernel/debug/bcachefs/*/; do
+	[[ -r $d/btree_transaction_stats ]] || continue
+	mkdir -p "$out/$(basename "$d")"
+	cat "$d/btree_transaction_stats" > "$out/$(basename "$d")/btree_transaction_stats" || true
+    done
+
+    for d in /sys/fs/bcachefs/*/; do
+	[[ -d $d/counters ]] || continue
+	mkdir -p "$out/$(basename "$d")"
+	cat "$d/internal/btree_trans_stats_json" > "$out/$(basename "$d")/btree_trans_stats.json" || true
+	cp -r "$d/time_stats_json" "$d/counters" "$out/$(basename "$d")/" || true
+    done
+}
+
+# bcachefs_umount_and_check [--ratio=N] <dev>...: a test's end - every
+# bcachefs filesystem's stats saved and it unmounted, <dev>s fsck'd without
+# repairing, then bcachefs_test_end_checks on the first: what they check is in
+# the superblock, which every member has.
+bcachefs_umount_and_check()
+{
+    local ratio=()
+
+    if [[ ${1:-} = --ratio=* ]]; then
+	ratio=("$1")
+	shift
+    fi
+
+    bcachefs_save_stats
+    umount -a -t bcachefs
+    bcachefs fsck -ny "$@"
+    bcachefs_test_end_checks "${ratio[@]}" "$1"
+}
+
 # Subvolumes deleted but not yet torn down: their key sits in state "unlinked"
 # until the cleanup worker runs bch2_subvolume_set_deleted().
 nr_unlinked_subvols()

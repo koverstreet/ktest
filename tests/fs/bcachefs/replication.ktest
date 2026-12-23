@@ -74,10 +74,7 @@ test_largebuckets()
 
     mount -t bcachefs ${ktest_scratch_dev[0]}:${ktest_scratch_dev[1]}:${ktest_scratch_dev[2]} /mnt
     dd if=/dev/zero of=/mnt/foo bs=8M count=1024 oflag=direct
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]} ${ktest_scratch_dev[1]} ${ktest_scratch_dev[2]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]} ${ktest_scratch_dev[1]} ${ktest_scratch_dev[2]}
 }
 
 # A mount naming devices of a mounted filesystem - some of them, or all in
@@ -299,10 +296,7 @@ test_replicas_variable_buckets()
     mount -t bcachefs "$(join_by : "${ktest_scratch_dev[@]}")" /mnt
     fs_mark -v -n 20000 -s 4096 -k -S 0 -D 1000 -N 100000 -d /mnt -t 60
     df -h /mnt
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]} ${ktest_scratch_dev[1]} ${ktest_scratch_dev[2]} ${ktest_scratch_dev[3]} ${ktest_scratch_dev[4]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]} ${ktest_scratch_dev[1]} ${ktest_scratch_dev[2]} ${ktest_scratch_dev[3]} ${ktest_scratch_dev[4]}
 }
 
 d_test_copygc_torture()
@@ -356,10 +350,7 @@ d_test_copygc_torture()
     expect_sysfs cache cached_data	0
 
     #disable_memory_faults
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]} ${ktest_scratch_dev[1]} ${ktest_scratch_dev[2]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]} ${ktest_scratch_dev[1]} ${ktest_scratch_dev[2]}
 }
 
 do_remove_test()
@@ -562,10 +553,7 @@ test_device_add()
     bcachefs fsck -n ${ktest_scratch_dev[0]} ${ktest_scratch_dev[1]}
 
     mount -t bcachefs ${ktest_scratch_dev[0]}:${ktest_scratch_dev[1]} /mnt
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]} ${ktest_scratch_dev[1]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]} ${ktest_scratch_dev[1]}
 }
 
 # Replicas must spread across failure domains - the flat per-device
@@ -621,10 +609,7 @@ test_failure_domains()
 	}
     '
 
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]} ${ktest_scratch_dev[1]} ${ktest_scratch_dev[2]} ${ktest_scratch_dev[3]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]} ${ktest_scratch_dev[1]} ${ktest_scratch_dev[2]} ${ktest_scratch_dev[3]}
 }
 
 test_device_add_label()
@@ -637,10 +622,7 @@ test_device_add_label()
     mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
     bcachefs device add -f --label=bar /mnt ${ktest_scratch_dev[1]}
     expect_sysfs dev-1 label bar
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]} ${ktest_scratch_dev[1]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]} ${ktest_scratch_dev[1]}
 }
 
 test_device_add_label_compound()
@@ -656,10 +638,7 @@ test_device_add_label_compound()
     mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
     bcachefs device add -f --label=foo.bar /mnt ${ktest_scratch_dev[1]}
     expect_sysfs dev-1 label foo.bar
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]} ${ktest_scratch_dev[1]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]} ${ktest_scratch_dev[1]}
 }
 
 test_device_add_offline()
@@ -688,10 +667,7 @@ test_device_add_offline()
     echo "Mounting multidevice"
     mount -t bcachefs ${ktest_scratch_dev[0]}:${ktest_scratch_dev[1]}:${ktest_scratch_dev[2]} /mnt
     md5sum -c /tmp/test.md5
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]} ${ktest_scratch_dev[1]} ${ktest_scratch_dev[2]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]} ${ktest_scratch_dev[1]} ${ktest_scratch_dev[2]}
 }
 
 test_device_add_remount()
@@ -711,10 +687,7 @@ test_device_add_remount()
     lsblk -f
 
     mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]} ${ktest_scratch_dev[1]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]} ${ktest_scratch_dev[1]}
 }
 
 test_device_set_state()
@@ -1022,10 +995,7 @@ test_device_set_state_offline()
 
     mount -t bcachefs ${ktest_scratch_dev[0]}:${ktest_scratch_dev[1]}:${ktest_scratch_dev[2]} /mnt
     grep rw /sys/block/[sv]dc/bcachefs/state
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]} ${ktest_scratch_dev[1]} ${ktest_scratch_dev[2]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]} ${ktest_scratch_dev[1]} ${ktest_scratch_dev[2]}
 }
 
 test_device_set_state_rw_offline()
@@ -1060,10 +1030,7 @@ test_device_set_state_rw_offline()
 	bcachefs device online ${ktest_scratch_dev[1]}
     done
 
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]} ${ktest_scratch_dev[1]} ${ktest_scratch_dev[2]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]} ${ktest_scratch_dev[1]} ${ktest_scratch_dev[2]}
 }
 
 test_device_readd()
@@ -1132,10 +1099,7 @@ test_device_repeated_add_remove()
         bcachefs device remove ${ktest_scratch_dev[1]}
     done
 
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 test_recovery()
@@ -1341,10 +1305,7 @@ test_read_corrupt_replicas()
     #cp --reflink /mnt/fiotest /mnt/fiotest.reflinked
     #dd if=/mnt/fiotest of=/dev/null bs=4k iflag=direct
 
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]} ${ktest_scratch_dev[1]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]} ${ktest_scratch_dev[1]}
     echo 0 > /sys/module/bcachefs/parameters/read_corrupt_ratio
     true
 }
@@ -1369,10 +1330,7 @@ test_write_corrupt()
 
     echo background > /sys/fs/bcachefs/*/options/background_target
 
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]} ${ktest_scratch_dev[1]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]} ${ktest_scratch_dev[1]}
 
     echo 0 > /sys/module/bcachefs/parameters/write_corrupt_ratio
     true
@@ -1528,10 +1486,7 @@ test_cmd_fs_usage()
     echo
     df -h /mnt
 
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]} ${ktest_scratch_dev[1]} ${ktest_scratch_dev[2]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]} ${ktest_scratch_dev[1]} ${ktest_scratch_dev[2]}
 }
 
 test_rereplicate()
@@ -1558,10 +1513,7 @@ test_rereplicate()
     umount /mnt
 
     mount -t bcachefs -o degraded ${ktest_scratch_dev[0]}:${ktest_scratch_dev[1]} /mnt
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]} ${ktest_scratch_dev[1]} ${ktest_scratch_dev[2]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]} ${ktest_scratch_dev[1]} ${ktest_scratch_dev[2]}
 }
 
 test_rereplicate2()
@@ -1717,10 +1669,7 @@ test_rereplicate_file()
     umount /mnt
     mount -t bcachefs -o degraded ${ktest_scratch_dev[0]} /mnt
     md5sum -c /root/foo.md5
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]} ${ktest_scratch_dev[1]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]} ${ktest_scratch_dev[1]}
 }
 
 # An IO path option change must re-replicate existing data no matter how the
@@ -1835,10 +1784,7 @@ rereplicate_opt_change_test()
 	    return 1
 	fi
     done
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]} ${ktest_scratch_dev[1]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]} ${ktest_scratch_dev[1]}
 }
 
 test_rereplicate_snapshot()		{ rereplicate_opt_change_test file set	 snap;	 }
@@ -2035,10 +1981,7 @@ disabled_change_replicas2()
 	#rm /mnt/foo
     done
 
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]} ${ktest_scratch_dev[1]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]} ${ktest_scratch_dev[1]}
 }
 
 test_replicas_gc()
@@ -2064,10 +2007,7 @@ test_replicas_gc()
 
     # test remount:
     mount -t bcachefs $devs /mnt
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[@]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[@]}
 
     [[ -f $p ]] && echo 0 > $p
     true
@@ -2285,10 +2225,7 @@ do_scrub()
 
     #perf record -a -o /root/perf.data -e bcachefs:error_throw --
     bcachefs scrub /mnt
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]} ${ktest_scratch_dev[1]} ${ktest_scratch_dev[2]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]} ${ktest_scratch_dev[1]} ${ktest_scratch_dev[2]}
 }
 
 test_scrub()
@@ -2384,10 +2321,7 @@ test_many_device_mount()
 
     mount -t bcachefs "$dev_str" /mnt
     dd if=/dev/zero of=/mnt/foo bs=1M count=64 oflag=direct
-    umount /mnt
-
-    bcachefs fsck -ny "${devs[@]}"
-    bcachefs_test_end_checks "${devs[0]}"
+    bcachefs_umount_and_check "${devs[@]}"
 
     for i in "${devs[@]}"; do
 	losetup -d "$i"
@@ -2555,10 +2489,7 @@ test_journal_flush_clean_devices()
 	ret=1
     fi
 
-    umount /mnt
-
-    bcachefs fsck -ny ${devs[@]}
-    bcachefs_test_end_checks ${devs[@]}
+    bcachefs_umount_and_check ${devs[@]}
     return $ret
 }
 
@@ -3890,10 +3821,7 @@ test_scrub_corrupt_replicated()
     fi
 
     cmp /mnt/testfile /root/scrub-orig
-    umount /mnt
-
-    bcachefs fsck -ny "${ktest_scratch_dev[@]}"
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check "${ktest_scratch_dev[@]}"
 }
 
 # Format with erasure coding, write data, wait for background reconcile
@@ -3982,10 +3910,7 @@ test_scrub_corrupt_ec_data()
     fi
 
     cmp /mnt/testfile /root/scrub-orig
-    umount /mnt
-
-    bcachefs fsck -ny "${ktest_scratch_dev[@]}"
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check "${ktest_scratch_dev[@]}"
 }
 
 test_scrub_corrupt_ec_parity()

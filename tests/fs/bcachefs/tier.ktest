@@ -58,10 +58,7 @@ test_tiering_torture()
 	--loops=10
 
     mount -o remount,ro /mnt
-    umount /mnt
-
-    bcachefs fsck -ny "${ktest_scratch_dev[@]}"
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check "${ktest_scratch_dev[@]}"
 }
 
 test_tiering()
@@ -131,10 +128,7 @@ test_tiering_buffered()
 	--name=randrw				\
 	--rw=randrw				\
 	--bsrange=512-16k
-    umount /mnt
-
-    bcachefs fsck -ny "${ktest_scratch_dev[@]}"
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check "${ktest_scratch_dev[@]}"
 }
 
 test_foreground_target_full_fallback()
@@ -160,10 +154,7 @@ test_foreground_target_full_fallback()
     sync
     bcachefs fs usage -h /mnt
 
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]} ${ktest_scratch_dev[2]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]} ${ktest_scratch_dev[2]}
 }
 
 test_writethrough()
@@ -357,10 +348,7 @@ test_tiering_cached_replicas()
 	esac
     done
 
-    umount /mnt
-
-    bcachefs fsck -ny "${ktest_scratch_dev[@]}"
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check "${ktest_scratch_dev[@]}"
 }
 
 test_tiering_variable_buckets()
@@ -404,10 +392,7 @@ test_device_add()
     bcachefs device add -f --label=hdd /mnt ${ktest_scratch_dev[1]}
 
     wait
-    umount /mnt
-
-    bcachefs fsck -ny "${ktest_scratch_dev[@]}"
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check "${ktest_scratch_dev[@]}"
 }
 
 test_device_remove()
@@ -537,10 +522,7 @@ test_change_replicas()
 #    done
 
     kill %1
-    umount /mnt
-
-    bcachefs fsck -ny "${ktest_scratch_dev[@]}"
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check "${ktest_scratch_dev[@]}"
 }
 
 test_concurrent_all_device_removal()
@@ -623,10 +605,7 @@ test_read_corrupt()
     #cp --reflink /mnt/fiotest /mnt/fiotest.reflinked
     #dd if=/mnt/fiotest of=/dev/null bs=4k iflag=direct
 
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 test_btree_read_corrupt()
@@ -1371,9 +1350,7 @@ test_reconcile_metadata_target_undersized()
 	return 1
     fi
 
-    umount /mnt
-    bcachefs fsck -ny "${ktest_scratch_dev[@]:0:4}"
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check "${ktest_scratch_dev[@]:0:4}"
 }
 
 # The same shape at the data level: data_replicas=3, background_target=one

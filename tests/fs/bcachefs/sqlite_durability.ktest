@@ -225,10 +225,7 @@ test_sqlite_bcachefs_control()
 
     mount -t bcachefs "${ktest_scratch_dev[1]}" /mnt
     sqlite_verify /mnt/temporalish.db "$sqlite_iterations"
-    umount /mnt
-
-    bcachefs fsck -ny "${ktest_scratch_dev[1]}"
-    bcachefs_test_end_checks "${ktest_scratch_dev[1]}"
+    bcachefs_umount_and_check "${ktest_scratch_dev[1]}"
 }
 
 test_sqlite_bcachefs_evacuate_recovery()
@@ -282,10 +279,7 @@ test_sqlite_bcachefs_evacuate_recovery()
 
     mount -t bcachefs "$bcachefs_devs" /mnt
     sqlite_verify /mnt/temporalish.db "$sqlite_iterations"
-    umount /mnt
-
-    bcachefs fsck -ny "${ktest_scratch_dev[2]}" "${ktest_scratch_dev[3]}" "${ktest_scratch_dev[4]}"
-    bcachefs_test_end_checks "${ktest_scratch_dev[2]}"
+    bcachefs_umount_and_check "${ktest_scratch_dev[2]}" "${ktest_scratch_dev[3]}" "${ktest_scratch_dev[4]}"
 }
 
 main "$@"

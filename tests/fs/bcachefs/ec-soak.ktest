@@ -39,10 +39,7 @@ test_ec_gc()
 
     # test remount:
     mount -t bcachefs $devs /mnt
-    umount /mnt
-
-    bcachefs fsck -ny "${ktest_scratch_dev[@]}"
-    bcachefs_test_end_checks "${ktest_scratch_dev[0]}"
+    bcachefs_umount_and_check "${ktest_scratch_dev[@]}"
 }
 
 test_ec_mixed_tiers()
@@ -89,10 +86,7 @@ test_ec_mixed_tiers()
     # test remount:
     echo "Testing remount"
     mount -t bcachefs -o fsck $devs /mnt
-    umount /mnt
-
-    bcachefs fsck -ny "${ktest_scratch_dev[@]}"
-    bcachefs_test_end_checks "${ktest_scratch_dev[0]}"
+    bcachefs_umount_and_check "${ktest_scratch_dev[@]}"
 }
 
 main "$@"

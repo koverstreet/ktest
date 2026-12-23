@@ -248,9 +248,7 @@ test_casefold_lookup_rename_unlink_storm()
     echo "created" > $dir/missing
     [[ $(cat $dir/MISSING) == "created" ]]
 
-    umount /mnt
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 # rmdir in a casefolded dir calls d_invalidate(), which waits for child dentries

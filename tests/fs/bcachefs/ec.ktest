@@ -41,10 +41,7 @@ test_ec_small()
     # test remount:
     echo "Testing remount"
     mount -t bcachefs -o fsck $devs /mnt
-    umount /mnt
-
-    bcachefs fsck -ny "${ktest_scratch_dev[@]}"
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check "${ktest_scratch_dev[@]}"
 }
 
 test_ec_umount()
@@ -390,10 +387,7 @@ do_ec_test()
     echo "Testing remount"
     mount -t bcachefs -o fsck $devs /mnt
     cat /mnt/fiotest > /dev/null
-    umount /mnt
-
-    bcachefs fsck -ny "${ktest_scratch_dev[@]}"
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check "${ktest_scratch_dev[@]}"
 }
 
 test_ec()
@@ -474,10 +468,7 @@ test_ec_crypto_background_target_scrub_before_remount()
     bcachefs scrub /mnt
     echo 3 > /proc/sys/vm/drop_caches
     md5sum -c /root/ec-background-file.md5
-    umount /mnt
-
-    bcachefs fsck -ny "${ktest_scratch_dev[@]}"
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check "${ktest_scratch_dev[@]}"
 }
 
 test_ec_mixed_tiers()
@@ -803,10 +794,7 @@ test_ec_gc()
 
     # test remount:
     mount -t bcachefs $devs /mnt
-    umount /mnt
-
-    bcachefs fsck -ny "${ktest_scratch_dev[@]}"
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check "${ktest_scratch_dev[@]}"
 }
 
 # Stripe reuse, and with it ec_old_stripe_fold() - the continuation that folds
@@ -963,10 +951,7 @@ test_ec_stripe_reuse()
 
     bcachefs fs usage -h /mnt
     bcachefs scrub /mnt
-    umount /mnt
-
-    bcachefs fsck -ny "${ktest_scratch_dev[@]}"
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check "${ktest_scratch_dev[@]}"
 }
 
 # A reused stripe that can't be reconstructed records damage against what it
@@ -1528,10 +1513,7 @@ test_device_failed()
     umount /mnt
 
     mount -t bcachefs "$(join_by : "${ktest_scratch_dev[@]}")" /mnt
-    umount /mnt
-
-    bcachefs fsck -ny "${ktest_scratch_dev[@]}"
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check "${ktest_scratch_dev[@]}"
 }
 
 test_ec_bucket_mismatch()
@@ -1743,10 +1725,7 @@ test_ec_stripe_buf_limit()
 
     sync
     bcachefs fs usage -h /mnt
-    umount /mnt
-
-    bcachefs fsck -ny "${ktest_scratch_dev[@]}"
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check "${ktest_scratch_dev[@]}"
 }
 
 test_ec_crash_recovery()
@@ -1791,10 +1770,7 @@ test_ec_crash_recovery()
 
     mount -t bcachefs $devs /mnt
     bcachefs scrub /mnt
-    umount /mnt
-
-    bcachefs fsck -ny "${ktest_scratch_dev[@]}"
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check "${ktest_scratch_dev[@]}"
 }
 
 test_ec_repair_stripe_ptr()
@@ -2445,9 +2421,7 @@ test_ec_evacuate_cancelled()
 	return 1
     fi
 
-    umount /mnt
-    bcachefs fsck -ny "${ktest_scratch_dev[@]}"
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check "${ktest_scratch_dev[@]}"
 }
 # Setting a device's durability to 0 should restore the durability of the data
 # on it: a replicated extent gets another replica, and a stripe gets its block
@@ -2574,9 +2548,7 @@ test_ec_durability_zero()
 	return 1
     fi
 
-    umount /mnt
-    bcachefs fsck -ny "${ktest_scratch_dev[@]}"
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check "${ktest_scratch_dev[@]}"
     return $ret
 }
 
@@ -2625,9 +2597,7 @@ test_durability_zero_rereplicate()
 	return 1
     fi
 
-    umount /mnt
-    bcachefs fsck -ny "${ktest_scratch_dev[@]}"
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check "${ktest_scratch_dev[@]}"
     return $ret
 }
 
@@ -2807,9 +2777,7 @@ test_ec_raise_parity()
 	return 1
     fi
 
-    umount /mnt
-    bcachefs fsck -ny "${devs[@]}"
-    bcachefs_test_end_checks ${devs[0]}
+    bcachefs_umount_and_check "${devs[@]}"
     return $ret
 }
 
@@ -2853,9 +2821,7 @@ test_ec_raise_parity_many_files()
     fi
     (cd /mnt && md5sum --quiet -c "$ktest_out/md5")
 
-    umount /mnt
-    bcachefs fsck -ny "${ktest_scratch_dev[@]}"
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check "${ktest_scratch_dev[@]}"
 }
 
 # Changing a stripe's redundancy to what its extents want: a stripe is raised,

@@ -196,10 +196,7 @@ test_prjquota_after_primary_device_remove()
     bcachefs device remove ${ktest_scratch_dev[0]} /mnt
     repquota -P -s /mnt
 
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[1]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[1]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[1]}
 }
 
 main "$@"

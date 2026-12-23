@@ -642,10 +642,7 @@ test_unplug_replug()
 	echo "contents of /mnt/foo changed across the unplug"
 	exit 1
     fi
-    umount /mnt
-
-    bcachefs fsck -ny $dev
-    bcachefs_test_end_checks $dev
+    bcachefs_umount_and_check $dev
 }
 
 # A device that turns up after the mount already gave up on it.

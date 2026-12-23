@@ -61,10 +61,7 @@ test_punch()
 
     mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
     md5sum /mnt/foo
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 test_remount_ro_rw()
@@ -80,10 +77,7 @@ test_remount_ro_rw()
     echo "test: remount-rw"
     mount -o remount,rw /mnt
     touch /mnt/bar
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 test_directory_stat_size_nonzero()
@@ -103,9 +97,7 @@ test_directory_stat_size_nonzero()
     test "$dir_size" -gt 0
     test "$root_size" -gt 0
 
-    umount /mnt
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 test_mount_again_after_ebusy()
@@ -122,10 +114,7 @@ test_mount_again_after_ebusy()
     echo "test: try mount rw (2)"
     assert_fails mount -t bcachefs -o rw ${ktest_scratch_dev[0]} /mnt2
 
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 # Emergency read-only lasts the rest of the mount, and stops the filesystem
@@ -172,10 +161,7 @@ test_mount_options()
     mount -t bcachefs $dev /mnt
     assert_fails mount -o remount,promote_target=not_a_device /mnt
     assert_fails mount -o remount,metadata_replicas=not_a_number /mnt
-    umount /mnt
-
-    bcachefs fsck -ny $dev
-    bcachefs_test_end_checks $dev
+    bcachefs_umount_and_check $dev
 }
 
 test_mount_by_filesystem_label()
@@ -195,10 +181,7 @@ test_mount_by_filesystem_label()
     echo "test: mount by filesystem label"
     mount -t bcachefs "LABEL=$label" /mnt
     touch /mnt/mounted-by-label
-    umount /mnt
-
-    bcachefs fsck -ny $dev
-    bcachefs_test_end_checks $dev
+    bcachefs_umount_and_check $dev
 }
 
 test_filesystem_label_commands()
@@ -229,10 +212,7 @@ test_filesystem_label_commands()
     umount /mnt
     mount -t bcachefs "$dev" /mnt
     test "$(bcachefs get-label /mnt)" = ktest_label_two
-    umount /mnt
-
-    bcachefs fsck -ny "$dev"
-    bcachefs_test_end_checks "$dev"
+    bcachefs_umount_and_check "$dev"
 }
 
 test_extent_merge2()
@@ -249,10 +229,7 @@ test_extent_merge2()
     fallocate -o    0 -l 4096 /mnt/foo
     fallocate -o 4096 -l 4096 /mnt/foo
 
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 
     [[ -f $p ]] && echo 0 > $p
     true
@@ -382,10 +359,7 @@ test_reflink3()
     for i in `seq 1 2 $end` ; do
         rm ${prefix}$i
     done
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 test_reflink2()
@@ -420,10 +394,7 @@ test_reflink2()
     rm /mnt/foo*
     cat /sys/kernel/debug/bcachefs/*/btrees/reflink/keys|wc -l
 
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 test_reflink()
@@ -453,10 +424,7 @@ test_reflink()
 
     [[ $nr_left = 0 ]]
 
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 test_fio_raw()
@@ -583,10 +551,7 @@ test_make_files()
     free -m
     echo 3 > /proc/sys/vm/drop_caches
     free -m
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 test_journal_resize()
@@ -626,10 +591,7 @@ test_drop_alloc()
     umount /mnt
 
     mount -t bcachefs -o fsck ${ktest_scratch_dev[0]} /mnt
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 test_reflink_inline_data()
@@ -644,10 +606,7 @@ test_reflink_inline_data()
     cp --reflink    /mnt/foo2 /mnt/foo3
     md5sum /root/foo /mnt/foo*
 
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 test_split_compressed()
@@ -659,10 +618,7 @@ test_split_compressed()
     # Test that splitting of compressed extents is working correctly:
     dd if=/dev/zero of=/mnt/foo bs=128k	    count=1 oflag=direct
     dd if=/dev/urandom of=/mnt/foo bs=4k    count=1 seek=1 oflag=direct conv=notrunc
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 # Regression test for merging compressed extents from different blobs:
@@ -724,10 +680,7 @@ test_compressed_merge_stale_data()
     done
     [[ $ret = 0 ]]
 
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 test_fcollapse()
@@ -750,10 +703,7 @@ test_fcollapse()
     ls -l /mnt/foo
     echo
 
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 test_finsert()
@@ -767,10 +717,7 @@ test_finsert()
     cat /sys/kernel/debug/bcachefs/*/btrees/extents/keys
 
     xfs_io -c "finsert 4k 4k" /mnt/foo
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 test_key_merge()
@@ -791,10 +738,7 @@ test_key_merge()
     # merges to a single extent.
     [[ $NR -le 4 ]]
 
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 test_key_merge_csum()
@@ -816,10 +760,7 @@ test_key_merge_csum()
     # 128 x 8K writes = 1MB; 1MB / 256K = 4 extents.
     [[ $NR -le 16 ]]
 
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 test_reconstruct_alloc()
@@ -849,10 +790,7 @@ test_reconstruct_alloc()
 
     bcachefs fsck -n ${ktest_scratch_dev[0]}
     mount -t bcachefs -o fsck ${ktest_scratch_dev[0]} /mnt
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 test_recovery()
@@ -907,10 +845,7 @@ test_lz4_zeros()
 
     dd if=/dev/zero of=/mnt/foo bs=1M count=10
     # XXX check disk space used
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 test_lz4_incompressible()
@@ -924,10 +859,7 @@ test_lz4_incompressible()
     mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
 
     dd if=/dev/urandom of=/mnt/foo || true
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 test_lz4()
@@ -956,10 +888,7 @@ test_lz4_buffered()
     echo starting rm
     rm -rf /mnt/*
 
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 test_gzip()
@@ -1050,10 +979,7 @@ test_crypto_locked_mnt()
     echo foo|bcachefs format -f --encrypted ${ktest_scratch_dev[0]}
     echo foo|bcachefs unlock -k session ${ktest_scratch_dev[0]}
     mount -t bcachefs -o verbose ${ktest_scratch_dev[0]} /mnt
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 test_crypto()
@@ -1062,10 +988,7 @@ test_crypto()
 	--encrypted --no_passphrase		\
 	${ktest_scratch_dev[0]}
     mount -t bcachefs -o fsck ${ktest_scratch_dev[0]} /mnt
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 test_crypto_lz4()
@@ -1171,10 +1094,7 @@ d_test_crypto_passphrase()
     echo ""|bcachefs unlock ${ktest_scratch_dev[0]}
 
     mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 test_partial_overwritten_extents()
@@ -1201,10 +1121,7 @@ test_partial_overwritten_extents()
     dd if=/dev/zero	of=/mnt/baz  bs=4k   count=1 skip=0 oflag=direct conv=notrunc
     dd if=/dev/zero	of=/mnt/baz  bs=4k   count=1 skip=7 oflag=direct conv=notrunc
     dd if=/mnt/baz	of=/dev/null bs=4k   count=8 skip=0 iflag=direct > /dev/null
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 # test the xattr interface for per-inode IO options:
@@ -1236,10 +1153,7 @@ test_xattr()
 
     getfattr -R -m - -d /mnt
 
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 test_quota()
@@ -1255,10 +1169,7 @@ test_quota()
     run_fio_randrw
 
     rm /mnt/fiotest
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 # quotactl(Q_SETQUOTA) a block hard limit in KiB, or with no limit print
@@ -1495,10 +1406,7 @@ test_journal_torture()
     run_fio_randrw
 
     #disable_memory_faults
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 test_online_resize()
@@ -1516,10 +1424,7 @@ test_online_resize()
     bcachefs device resize ${ktest_scratch_dev[0]}
     df -h /mnt
 
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 # Format puts a backup superblock at the end of the device, rounded down to a
@@ -1544,10 +1449,7 @@ test_online_resize_sb_in_tail()
     # Fill it, so every bucket - the one holding that superblock too - gets used
     dd if=/dev/zero of=/mnt/fill bs=1M oflag=direct 2>/dev/null || true
     sync
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 # What #785 left behind on filesystems that hit it: a superblock written into a
@@ -1785,10 +1687,7 @@ test_offline_resize()
 
     mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
     df -h /mnt
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 require-kernel-config BLK_DEV_DM
@@ -1827,10 +1726,7 @@ test_sysfs()
 
     find -H /sys/fs/bcachefs/ -type f -perm -0400 -exec cat {} \; > /dev/null
 
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 test_debugfs()
@@ -1844,10 +1740,7 @@ test_debugfs()
 
     find -H /sys/kernel/debug/bcachefs/ -type f -perm -0400 -exec cat {} \; > /dev/null
 
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 # A write of an unknown name to logged_op_fail_next is EINVAL and must leave
@@ -1892,10 +1785,7 @@ test_set_option()
 
     mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
     grep lz4 /sys/fs/bcachefs/*/options/compression
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 test_update_command()
@@ -1922,10 +1812,7 @@ test_update_command()
     version_upgrade_selected="$(grep -oP '\[\K[^\]]+' <<<"$version_upgrade")"
     [[ $version_upgrade_selected == none ]]
 
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 disabled_test_swapfile()
@@ -1938,10 +1825,7 @@ disabled_test_swapfile()
     swapon  /mnt/swapfile
     swapoff /mnt/swapfile
 
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 # we don't currently have fault injection:
@@ -2009,10 +1893,7 @@ test_long_name()
     done
     echo $i
 
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 test_many_files()
@@ -2028,10 +1909,7 @@ test_many_files()
     umount /mnt
 
     mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 disabled_test_invalid_keys()
@@ -2066,10 +1944,7 @@ test_buffered_reads()
 
     time dd if=/mnt/foo of=/dev/null bs=1M count=1024
 
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 # Small filesystem tests currently disabled - TODO item:
@@ -2087,10 +1962,7 @@ d_test_small_fs()
     dd if=/dev/zero of=/mnt/foo bs=4k oflag=direct 2>/dev/null || true
 
     df -h /mnt
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 d_test_small_torture()
@@ -2125,10 +1997,7 @@ test_gc()
     umount /mnt
 
     mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 test_attr_inherit()
@@ -2159,10 +2028,7 @@ test_attr_inherit()
     setfattr -x bcachefs.compression        /mnt/bar/baz
     getfattr -R -d -m - /mnt/bar/baz
 
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 test_setattr()
@@ -2180,10 +2046,7 @@ test_setattr()
     bcachefs set-file-option --foreground_target= /mnt/foo
     getfattr -R -d -m - /mnt
 
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 test_mount_twice()
@@ -2630,10 +2493,7 @@ d_test_nocow_fragmented()
     run_fio_randrw
     echo 1 > /sys/fs/bcachefs/*/options/nocow
     dd if=/dev/zero of=/mnt/fiotest bs=1M oflag=direct
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 d_test_nocow_fragmented2()
@@ -3204,10 +3064,7 @@ narrow_crcs_test()
 	echo "ERROR: file contents changed"
 	ret=1
     fi
-    umount /mnt
-
-    bcachefs fsck -ny $dev
-    bcachefs_test_end_checks $dev
+    bcachefs_umount_and_check $dev
     return $ret
 }
 

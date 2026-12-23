@@ -702,11 +702,7 @@ test_subvol_mv_snapshot2()
     bcachefs subvolume create /mnt/sub
     bcachefs subvolume snapshot /mnt/sub /mnt/snap
     mv /mnt/sub /mnt/sub-renamed
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 # Test moving a subvol to another subvol

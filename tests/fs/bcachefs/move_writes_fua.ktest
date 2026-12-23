@@ -127,9 +127,7 @@ run_move_writes_fua_case()
 	return 1
     fi
 
-    umount /mnt
-    bcachefs fsck -ny "${ktest_scratch_dev[@]}"
-    bcachefs_test_end_checks "${ktest_scratch_dev[0]}"
+    bcachefs_umount_and_check "${ktest_scratch_dev[@]}"
 }
 
 test_move_writes_default_without_fua()

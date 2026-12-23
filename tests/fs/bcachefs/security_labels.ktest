@@ -44,10 +44,7 @@ test_security_xattr_roundtrip()
     getfattr -n security.selinux --only-values /mnt/selinux-test |
 	grep -qx system_u:object_r:unlabeled_t:s0
 
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 test_creation_labels()
@@ -86,10 +83,7 @@ test_creation_labels()
     mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
     getfattr -n security.SMACK64 --only-values /mnt/file >/dev/null ||
 	{ echo "FAIL: security.SMACK64 not persisted across remount"; return 1; }
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 #
@@ -149,10 +143,7 @@ test_snapshot_labeled_subvol()
     mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
     getfattr -n security.SMACK64 --only-values /mnt/snap >/dev/null ||
 	{ echo "FAIL: snapshot label not persisted across remount"; return 1; }
-    umount /mnt
-
-    bcachefs fsck -ny ${ktest_scratch_dev[0]}
-    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
 main "$@"

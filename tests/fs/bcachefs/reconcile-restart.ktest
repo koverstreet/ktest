@@ -109,9 +109,7 @@ test_reconcile_survives_ro_roundtrip()
     # restart path early-returns and the gated one at fs.c:613 is all that's left.
     require_reconcile_thread "after remount ro -> rw"
 
-    umount /mnt
-    bcachefs fsck -ny "$dev"
-    bcachefs_test_end_checks "$dev"
+    bcachefs_umount_and_check "$dev"
 }
 
 # Second way to lose the thread, found while auditing #1209 (HondaRulez: two
@@ -202,9 +200,7 @@ test_reconcile_survives_disable_during_scan()
     fi
     echo "OK: the reconcile thread didn't exit on an error after toggling reconcile_enabled during a scan"
 
-    umount /mnt
-    bcachefs fsck -ny "$dev"
-    bcachefs_test_end_checks "$dev"
+    bcachefs_umount_and_check "$dev"
 }
 
 # pending reconcile work in bytes, from fs usage
@@ -351,9 +347,7 @@ test_reconcile_freezes_during_moves()
 	return 1
     fi
 
-    umount /mnt
-    bcachefs fsck -ny "$dev"
-    bcachefs_test_end_checks "$dev"
+    bcachefs_umount_and_check "$dev"
 }
 
 main "$@"
