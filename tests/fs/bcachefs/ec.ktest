@@ -3203,26 +3203,60 @@ test_ec_lower_parity_mixed()
 # data_replicas raised, and set back while the stripes are being raised: the
 # stripes pending a raise go back to as they were, and those already raised
 # are lowered again.
+#
+# A fast kernel raises them all before a first look, so reconcile_hold_work
+# holds the raise: the scan finds every stripe, then reconcile is let go until
+# some are raised.
 test_ec_redundancy_changed_back()
 {
+    local hold=/sys/module/bcachefs/parameters/reconcile_hold_work
+
     set_watchdog 600
+    # before mounting: a skip leaves the filesystem mounted for the next test
+    [[ -w $hold ]] || ktest_skip "$hold missing - a module from before the knob"
 
     red_format 2
-    red_write a 640
+    red_write a 6400
     red_wait
 
+    trap "echo 0 > $hold" RETURN
+    echo 1 > $hold
     bcachefs set-fs-option --data_replicas=3 /mnt
-    local i stripes ret=0
+
+    local i all stripes ret=0
     for (( i = 0; i < 600; i++ )); do
-	stripes=$(ec_reconcile_stripes)
-	[[ $stripes != MISSING && $stripes != 0 ]] && break
+	[[ $(cat /sys/fs/bcachefs/*/reconcile_scan_pending) == 0 ]] && break
 	sleep 0.1
     done
-    if [[ $stripes == MISSING || $stripes == 0 ]]; then
+    all=$(ec_reconcile_stripes)
+    if [[ $all == MISSING || $all == 0 ]]; then
 	echo "NOT ARMED: no stripe pending a raise after raising data_replicas"
 	return 1
     fi
+
+    echo 0 > $hold
+    echo 1 > /sys/fs/bcachefs/*/internal/trigger_reconcile_wakeup
+    for (( i = 0; i < 6000; i++ )); do
+	[[ $(ec_reconcile_stripes) != "$all" ]] && break
+    done
+    echo 1 > $hold
+
+    # what was in flight finishes
+    stripes=$(ec_reconcile_stripes)
+    for (( i = 0; i < 60; i++ )); do
+	sleep 0.5
+	[[ $(ec_reconcile_stripes) == "$stripes" ]] && break
+	stripes=$(ec_reconcile_stripes)
+    done
+    echo "$stripes of $all stripes pending a raise when data_replicas goes back"
+    if [[ $stripes == "$all" || $stripes == 0 ]]; then
+	echo "NOT ARMED: no stripe raised, or none left pending"
+	return 1
+    fi
+
     bcachefs set-fs-option --data_replicas=2 /mnt
+    echo 0 > $hold
+    echo 1 > /sys/fs/bcachefs/*/internal/trigger_reconcile_wakeup
     red_wait
 
     red_check_settled || ret=1
