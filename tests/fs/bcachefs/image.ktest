@@ -55,6 +55,7 @@ build_from_fs()
 	echo "rsync passed"
     fi
 
+    umount /mnt
     bcachefs_umount_and_check ${ktest_scratch_dev[1]}
 }
 
