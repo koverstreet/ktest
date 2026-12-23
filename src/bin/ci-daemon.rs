@@ -541,7 +541,7 @@ async fn run_ktest_job_inner(
             subtest_result_key(&p.test, &remaining[0], &p.kernel, &p.env),
         );
         let inner = format!(
-            "cd {ws}; {env}~/ktest/lib/supervisor -T 1200 -f {full_log} \
+            "cd {ws}; {env}ktest_result_base={base} ~/ktest/lib/supervisor -T 1200 -f {full_log} \
              -S -F -b {base} -o ktest-out/out -- {runner} ~/ktest/tests/{test} {subtests}",
             ws = ws,
             env = job_env_prefix(&p.env, &ws),

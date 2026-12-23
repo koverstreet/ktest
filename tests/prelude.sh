@@ -928,7 +928,9 @@ run_test()
     local test_name=$1
     local test_fn=test_$test_name
     local out_base=${ktest_out:-/ktest-out}
-    local test_output=$out_base/out/$test_file.$test_name
+    # where the supervisor writes this subtest's status and log: the CI names
+    # it with the kernel and env too, and pulls only that
+    local test_output=$out_base/out/${ktest_result_base:-$test_file}.${test_name//\//.}
 
     if [[ $(type -t $test_fn) != function ]]; then
 	echo "test $test_name does not exist"
@@ -936,6 +938,7 @@ run_test()
     fi
 
     mkdir -p $test_output
+    export ktest_test_output=$test_output
 
     if ktest_in_vm; then
 	echo "|/bin/cp --sparse=always /dev/stdin $test_output/core.%e.PID%p.SIG%s.TIME%t" > /proc/sys/kernel/core_pattern
