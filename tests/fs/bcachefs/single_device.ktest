@@ -1788,6 +1788,90 @@ test_set_option()
     bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
+# An option set by mount is in use, but not in the superblock. Setting it at
+# runtime to what the superblock has must still change what's in use.
+test_set_option_over_mount_option()
+{
+    set_watchdog 60
+    run_quiet "" bcachefs format -f ${ktest_scratch_dev[0]}
+
+    mount -t bcachefs -o gc_reserve_bytes=64M,journal_flush_delay=500 ${ktest_scratch_dev[0]} /mnt
+    cd /sys/fs/bcachefs/*/options
+    [[ $(cat journal_flush_delay) = 500 ]]
+    [[ $(cat gc_reserve_bytes) != 0 ]]
+
+    # the defaults, as in the superblock
+    echo 1000 > journal_flush_delay
+    echo 0 > gc_reserve_bytes
+    local flush_delay=$(cat journal_flush_delay) reserve=$(cat gc_reserve_bytes)
+    cd /
+
+    echo "now: journal_flush_delay $flush_delay gc_reserve_bytes $reserve"
+    [[ $flush_delay = 1000 ]]
+    [[ $reserve = 0 ]]
+
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
+}
+
+# The copygc reserve comes off the filesystem's capacity: changing it at runtime
+# changes that, there and back, without a remount.
+test_set_gc_reserve()
+{
+    set_watchdog 60
+    run_quiet "" bcachefs format -f --gc_reserve_percent=8 ${ktest_scratch_dev[0]}
+
+    mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
+    cd /sys/fs/bcachefs/*/options
+
+    local at_8=$(stat -f -c %b /mnt)
+    echo 20 > gc_reserve_percent
+    local at_20=$(stat -f -c %b /mnt)
+    echo 8 > gc_reserve_percent
+    local back_at_8=$(stat -f -c %b /mnt)
+    echo $((1 << 30)) > gc_reserve_bytes
+    local at_1G=$(stat -f -c %b /mnt)
+    echo 0 > gc_reserve_bytes
+    local bytes_off=$(stat -f -c %b /mnt)
+    cd /
+
+    echo "blocks: at 8% $at_8, at 20% $at_20, back at 8% $back_at_8, at 1G $at_1G, back at 8% $bytes_off"
+    (( at_20 < at_8 ))
+    (( back_at_8 == at_8 ))
+    (( at_1G != at_8 ))
+    (( bytes_off == at_8 ))
+
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
+}
+
+# Setting options that recalculate capacity while the filesystem goes read-only:
+# that needs state_lock, which going read-only holds while it waits for writes.
+test_set_option_vs_remount_ro()
+{
+    set_watchdog 120
+    run_quiet "" bcachefs format -f ${ktest_scratch_dev[0]}
+    mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
+
+    # EROFS while it's read-only
+    (cd /sys/fs/bcachefs/*/
+     while :; do
+	 for i in 1 2; do
+	     echo $i > dev-0/durability || true
+	     echo $((i + 7)) > options/gc_reserve_percent || true
+	 done
+     done) 2> /dev/null &
+    local setter=$!
+
+    for i in $(seq 100); do
+	mount -o remount,ro /mnt
+	mount -o remount,rw /mnt
+    done
+
+    kill $setter
+    wait $setter || true
+    echo 1 > /sys/fs/bcachefs/*/dev-0/durability
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
+}
+
 test_update_command()
 {
     set_watchdog 60
