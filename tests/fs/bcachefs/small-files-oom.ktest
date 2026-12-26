@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+#
+# Making many small files, then find and touch over them, beside a light load
+# of random overwrites: runs a small machine out of memory, or locks up.
+#
+# What's filled memory, in different runs:
+#   - inodes: touch leaves each dirty, and writeback, a commit at a time, is
+#     slower than they come
+#   - the key cache, whose dirty keys wait on journal reclaim
+#   - dirty btree nodes
+# It's also locked up, for good and with memory to spare: a write buffer flush
+# waited for dirty nodes to be written, journal reclaim for the flush.
+#
+# Fails if anything is OOM killed; the VM may panic instead ("System is
+# deadlocked on memory"). It prints the btree and key caches' state every
+# second.
+#
+# Takes about 5 minutes once the kernel and module are built. The disk images,
+# in the VM's temporary directory (-T), grow to about 10G.
+#
+# The VM has 2G, too little to build the module in: if it isn't cached yet,
+# run this once with ktest_oom_mem=8G first. The result of that run doesn't
+# matter.
+
+. "$(dirname "$(readlink -e "${BASH_SOURCE[0]}")")/bcachefs-test-libs.sh"
+
+config-mem "${ktest_oom_mem:-2G}"
+config-timeout 1200
+
+# Three for cached copies, then six for everything else. File data isn't
+# written, no_data_io, so they're sparse but for the metadata.
+for i in 1 2 3; do
+    config-scratch-devs 6G
+done
+for i in 1 2 3 4 5 6; do
+    config-scratch-devs 14G
+done
+
+oom_kills()
+{
+    awk '/^oom_kill / {print $2}' /proc/vmstat
+}
+
+watch_cache()
+{
+    trap - ERR
+    set +e
+    echo -1000 > /proc/$BASHPID/oom_score_adj
+    while :; do
+	echo "t=$SECONDS $(awk '/^(live|dirty|in flight):/ {
+		n = $NF; gsub(/[()]/, "", n); sub(/:.*/, ""); gsub(/ /, "_"); printf "%s=%s ", $0, n }' \
+	    /sys/fs/bcachefs/*-*/internal/btree_cache 2>/dev/null)" \
+	    "avail=$(awk '/MemAvailable/ {print int($2 / 1024)}' /proc/meminfo)M oom_kills=$(oom_kills)" \
+	    "$(awk '/^(keys|dirty)/ {sub(/:$/, "", $1); printf "key_cache_%s=%s ", $1, $NF}' /sys/fs/bcachefs/*-*/internal/btree_key_cache 2>/dev/null)"
+	sleep 1
+    done
+}
+
+run_fio()
+{
+    # fio's what should be killed, not us
+    (echo 500 > /proc/$BASHPID/oom_score_adj
+     exec fio --name=$1 --filename=/mnt/f --direct=1 --ioengine=libaio --iodepth=64 --bs=4k \
+	 --minimal "${@:2}") > /dev/null
+}
+
+test_small_files_oom()
+{
+    # the OOM killer can take the harness too, and leave the VM idle
+    set_watchdog 900
+    echo -1000 > /proc/$BASHPID/oom_score_adj
+
+    local cache=("${ktest_scratch_dev[@]:0:3}") meta=("${ktest_scratch_dev[@]:3:6}")
+
+    run_quiet "" bcachefs format -f --btree_node_size=256k --bucket_size=512k	\
+	--data_checksum=none --metadata_replicas=2 --data_replicas=2		\
+	--metadata_target=ssd --foreground_target=cache				\
+	--promote_target=cache --background_target=hdd				\
+	--label=ssd ${meta[0]} --label=hdd ${meta[@]:1}				\
+	--data_allowed=user --durability=0 --label=cache ${cache[@]}
+
+    local all=$(IFS=:; echo "${meta[*]}:${cache[*]}")
+    local opts=no_data_io,gc_reserve_bytes=1M,copygc_enabled=0,reconcile_enabled=0
+    mount -t bcachefs -o $opts $all /mnt
+
+    # Every other block, then the rest: neighbours in the file aren't
+    # neighbours on disk, so extents don't merge
+    truncate -s 10G /mnt/f
+    run_fio even --rw=write:4k --offset=0  --size=100% --io_size=5G
+    run_fio odd  --rw=write:4k --offset=4k --size=100% --io_size=5G
+    sync
+    echo "filled in ${SECONDS}s"
+
+    watch_cache &
+    local watch=$! ret=0 before=$(oom_kills) pids=() i pid
+
+    for i in $(seq 16); do
+	(echo 500 > /proc/$BASHPID/oom_score_adj
+	 mkdir /mnt/d$i
+	 cd /mnt/d$i
+	 end=$((SECONDS + 90))
+	 for ((j = 0; SECONDS < end; j++)); do
+	     mkdir $j
+	     for k in 1 2 3 4 5 6 7 8; do
+		 echo x > $j/$k
+	     done
+	 done) &
+	pids+=($!)
+    done
+    for pid in ${pids[@]}; do
+	wait $pid || ret=$?
+    done
+    echo "made $(df -i --output=iused /mnt | tail -1) files"
+
+    run_fio overwrite --rw=randwrite --norandommap --randrepeat=0 --iodepth=8	\
+	--rate_iops=500 --time_based --runtime=90 --size=10G &
+    pids=($!)
+    for i in $(seq 16); do
+	(echo 500 > /proc/$BASHPID/oom_score_adj
+	 end=$((SECONDS + 90))
+	 while (( SECONDS < end )); do
+	     find /mnt/d$i -type f -size +100k
+	     find /mnt/d$i -type f -exec touch {} +
+	 done) &
+	pids+=($!)
+    done
+    for pid in ${pids[@]}; do
+	wait $pid || ret=$?
+    done
+
+    kill $watch
+    wait $watch || true
+
+    local kills=$(($(oom_kills) - before))
+    echo "load $ret, $kills processes killed, ${SECONDS}s"
+    if (( ret || kills )); then
+	cat /sys/fs/bcachefs/*-*/internal/btree_cache
+	echo "ERROR: ran out of memory: load $ret, $kills processes killed"
+	return 1
+    fi
+    umount /mnt
+}
+
+main "$@"
