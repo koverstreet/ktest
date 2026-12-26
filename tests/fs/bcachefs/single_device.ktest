@@ -1156,6 +1156,30 @@ test_xattr()
     bcachefs_umount_and_check ${ktest_scratch_dev[0]}
 }
 
+# From 7.0 a file_operations without ->setlease refuses F_SETLEASE with EINVAL:
+# flux, #bcache 12-25 - Samba oplocks and knfsd delegations need leases
+test_setlease()
+{
+    set_watchdog 60
+    run_quiet "" bcachefs format -f ${ktest_scratch_dev[0]}
+    mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
+
+    echo foo > /mnt/foo
+    python3 - /mnt/foo <<'PY'
+import fcntl, os, sys
+F_SETLEASE, F_GETLEASE = 1024, 1025
+for mode, lease in ((os.O_RDONLY, fcntl.F_RDLCK), (os.O_WRONLY, fcntl.F_WRLCK)):
+    fd = os.open(sys.argv[1], mode)
+    fcntl.fcntl(fd, F_SETLEASE, lease)
+    assert fcntl.fcntl(fd, F_GETLEASE) == lease
+    fcntl.fcntl(fd, F_SETLEASE, fcntl.F_UNLCK)
+    os.close(fd)
+print("leases taken and released")
+PY
+
+    bcachefs_umount_and_check ${ktest_scratch_dev[0]}
+}
+
 test_quota()
 {
     set_watchdog 60
