@@ -1,0 +1,214 @@
+#!/usr/bin/env bash
+#
+# Btree node writes with only their mempools' reserves to go on: updates and
+# journal replay have to go on too, if slowly.
+#
+# The reserve for a node write's bvecs is one element. start_write() waited for
+# it with node locks held that the completion of the write that had it needed,
+# to update the node's key: both waited for good, and then everything else did.
+#
+# With kernel fault injection: slab allocations made in start_write() fail, and
+# no others do. The disks are slow, so that writes are in flight for a while.
+
+. "$(dirname "$(readlink -e "${BASH_SOURCE[0]}")")/bcachefs-test-libs.sh"
+
+require-kernel-config DM_DELAY
+require-kernel-config FAULT_INJECTION,FAILSLAB
+require-kernel-config FAULT_INJECTION_DEBUG_FS,FAULT_INJECTION_STACKTRACE_FILTER
+
+config-timeout 1200
+
+# Three for cached copies, then six for everything else. File data isn't
+# written, no_data_io, so they're sparse but for the metadata.
+for i in 1 2 3; do
+    config-scratch-devs 6G
+done
+for i in 1 2 3 4 5 6; do
+    config-scratch-devs 14G
+done
+
+oom_kills()
+{
+    awk '/^oom_kill / {print $2}' /proc/vmstat
+}
+
+watch_cache()
+{
+    trap - ERR
+    set +e
+    echo -1000 > /proc/$BASHPID/oom_score_adj
+    while :; do
+	echo "t=$SECONDS $(awk '/^(live|dirty|in flight):/ {
+		n = $NF; gsub(/[()]/, "", n); sub(/:.*/, ""); gsub(/ /, "_"); printf "%s=%s ", $0, n }' \
+	    /sys/fs/bcachefs/*-*/internal/btree_cache 2>/dev/null)" \
+	    "avail=$(awk '/MemAvailable/ {print int($2 / 1024)}' /proc/meminfo)M oom_kills=$(oom_kills)"
+	sleep 1
+    done
+}
+
+run_fio()
+{
+    # fio's what should be killed, not us
+    (echo 500 > /proc/$BASHPID/oom_score_adj
+     exec fio --name=$1 --filename=/mnt/f --direct=1 --ioengine=libaio --iodepth=64 --bs=4k \
+	 --minimal "${@:2}") > /dev/null
+}
+
+# @1 100 for all of them, 0 for none
+fail_node_write_allocs()
+{
+    local d=/sys/kernel/debug/failslab
+    local range=($(sort /proc/kallsyms |
+	awk '$3 ~ /5btree5write11start_write$/ {f = 1; print $1; next} f {print $1; f = 0}'))
+    if (( ${#range[@]} != 2 )); then
+	echo "ERROR: no btree::write::start_write() in kallsyms"
+	return 1
+    fi
+    echo 0 > $d/probability
+    echo 0x${range[0]} > $d/require-start
+    echo 0x${range[1]} > $d/require-end
+    echo 32 > $d/stacktrace-depth
+    echo N > $d/ignore-gfp-wait
+    echo 1 > $d/interval
+    echo 0 > $d/verbose
+    # counted down, for failed()
+    (( ! $1 )) || echo 1000000000 > $d/times
+    echo $1 > $d/probability
+}
+
+failed()
+{
+    echo $((1000000000 - $(cat /sys/kernel/debug/failslab/times)))
+}
+
+# @1 create or reload, @2 ms per read and write
+set_delay()
+{
+    local i
+    for i in ${!disks[@]}; do
+	dmsetup $1 meta$i --table \
+	    "0 $(blockdev --getsz ${disks[$i]}) delay ${disks[$i]} 0 $2 ${disks[$i]} 0 $2"
+	if [[ $1 = reload ]]; then
+	    dmsetup suspend meta$i
+	    dmsetup resume meta$i
+	fi
+    done
+}
+
+commits()
+{
+    awk '/since mount/ {print $3}' /sys/fs/bcachefs/*-*/counters/transaction_commit 2>/dev/null
+}
+
+bcachefs_stacks()
+{
+    local p s
+    for p in /proc/[0-9]*; do
+	s=$(cat $p/stack 2>/dev/null) || true
+	if [[ $s = *bcachefs* ]]; then
+	    echo "$(cat $p/comm 2>/dev/null): $(sed 's/^\[<0>\] //; s/+0x.*//' <<< "$s" | tr '\n' '<')"
+	fi
+    done
+}
+
+# @1 pid, until it's done: there have to be commits every minute
+progresses()
+{
+    local last= now same=0
+    while kill -0 $1 2>/dev/null; do
+	now=$(commits) || true
+	echo "commits: $now, node write allocations failed: $(failed)"
+	[[ $now = "$last" ]] && same=$((same + 1)) || same=0
+	last=$now
+	if (( same >= 12 )); then
+	    bcachefs_stacks
+	    fail_node_write_allocs 0
+	    echo "ERROR: no commits for a minute"
+	    return 1
+	fi
+	sleep 5
+    done
+}
+
+# sets all, opts and disks
+setup()
+{
+    set_watchdog 900
+
+    local cache=("${ktest_scratch_dev[@]:0:3}") meta=() i
+    disks=("${ktest_scratch_dev[@]:3:6}")
+    modprobe dm-delay
+    for i in ${!disks[@]}; do
+	meta+=(/dev/mapper/meta$i)
+    done
+    set_delay create 0
+
+    run_quiet "" bcachefs format -f --btree_node_size=256k --bucket_size=512k	\
+	--data_checksum=none --metadata_replicas=2 --data_replicas=2		\
+	--metadata_target=ssd --foreground_target=cache				\
+	--promote_target=cache --background_target=hdd				\
+	--label=ssd ${meta[0]} --label=hdd ${meta[@]:1}				\
+	--data_allowed=user --durability=0 --label=cache ${cache[@]}
+
+    all=$(IFS=:; echo "${meta[*]}:${cache[*]}")
+    opts=no_data_io,gc_reserve_bytes=1M,copygc_enabled=0,reconcile_enabled=0
+    mount -t bcachefs -o $opts $all /mnt
+
+    # Every other block, then the rest: neighbours in the file aren't
+    # neighbours on disk, so extents don't merge
+    truncate -s 10G /mnt/f
+    run_fio even --rw=write:4k --offset=0  --size=100% --io_size=5G
+    run_fio odd  --rw=write:4k --offset=4k --size=100% --io_size=5G
+    sync
+    echo "filled in ${SECONDS}s"
+    set_delay reload 10
+}
+
+finish()
+{
+    if (( ! $(failed) )); then
+	echo "ERROR: no allocations failed"
+	return 1
+    fi
+    fail_node_write_allocs 0
+    set_delay reload 0
+    umount /mnt
+}
+
+overwrite()
+{
+    run_fio overwrite --rw=randwrite --norandommap --randrepeat=0	\
+	--time_based --runtime=60 --size=10G
+}
+
+test_node_write_reserve_overwrite()
+{
+    local all opts disks
+    setup
+
+    fail_node_write_allocs 100
+    overwrite &
+    progresses $!
+    wait $!
+    finish
+}
+
+test_node_write_reserve_replay()
+{
+    local all opts disks
+    setup
+
+    overwrite &
+    sleep 40
+    echo 1 > /sys/fs/bcachefs/*-*/internal/trigger_emergency_read_only
+    wait $! || true
+    umount /mnt
+
+    fail_node_write_allocs 100
+    mount -t bcachefs -o $opts $all /mnt &
+    progresses $!
+    wait $!
+    finish
+}
+
+main "$@"
