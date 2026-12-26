@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+#
+# Freezing for suspend, under load. The freezer never freezes a workqueue's
+# worker, and waits for a freezable queue's running items to finish - so work
+# that waits on frozen work holds up suspend, unless it freezes in place.
+# pm_test=freezer freezes and thaws without suspending.
+#
+# qubitnano, 12-25: a write buffer flush on bcachefs_wb_flush, in a sync btree
+# node read whose task resumed on bcachefs_btree_read_complete. So the btree
+# cache is dropped before every freeze, for node reads in flight; small fsync'd
+# writes keep the journal busy, for flushes blocked on a reservation, and make
+# flushes big enough to shard; and the filesystem's tiered, for the movers -
+# reconcile moving data down, promotes moving it back up - which have frozen
+# wrong before (bcachefs#700). A freeze counts only if a write buffer flush was
+# running as it started, and a run has to have had enough of those, sharded
+# flushes, data moved and data promoted, or it tested nothing.
+
+. $(dirname $(readlink -e "${BASH_SOURCE[0]}"))/bcachefs-test-libs.sh
+
+require-git http://evilpiepirate.org/git/xfstests.git ../xfstests
+
+config-scratch-devs 2G
+config-scratch-devs 2G
+config-scratch-devs 8G
+config-scratch-devs 8G
+config-cpus 8
+
+wb_stats()
+{
+    cat /sys/fs/bcachefs/*/internal/btree_write_buffer
+}
+
+flush_running()
+{
+    wb_stats | grep -q 'flush work:.*busy'
+}
+
+counted()
+{
+    awk '/since mount/ {print $3}' /sys/fs/bcachefs/*/counters/$1 | grep -q '[1-9]'
+}
+
+freeze_loop()
+{
+    local attempts=$1 i failed=0 armed=0
+
+    echo 5000 > /sys/power/pm_freeze_timeout
+    echo freezer > /sys/power/pm_test
+
+    for i in $(seq 1 $attempts); do
+	sleep $(printf '0.%03d' $((RANDOM % 500)))
+	echo 2 > /proc/sys/vm/drop_caches
+
+	flush_running && armed=$((armed + 1))
+	if ! echo freeze > /sys/power/state; then
+	    echo "attempt $i: FREEZE FAILED"
+	    failed=$((failed + 1))
+	fi
+    done
+
+    echo none > /sys/power/pm_test
+
+    if (( failed )); then
+	dmesg | grep -A40 "Freezing.*failed" | tail -120 || true
+	echo "FAILED: $failed of $attempts freezes failed"
+	return 1
+    fi
+    echo "$attempts freezes, $armed with a write buffer flush running"
+    if (( armed < attempts / 10 )); then
+	echo "FAILED: a flush was running at only $armed freezes - this run tests too little"
+	return 1
+    fi
+}
+
+test_freeze_under_load()
+{
+    set_watchdog 1800
+
+    run_quiet "building fsstress" make -j $ktest_cpus -C "$ktest_deps_dir/xfstests"
+
+    run_quiet "" bcachefs format -f			\
+	--block_size=4k					\
+	--btree_node_size=64k				\
+	--bucket_size=256k				\
+	--label=ssd.ssd1 ${ktest_scratch_dev[0]}	\
+	--label=ssd.ssd2 ${ktest_scratch_dev[1]}	\
+	--label=hdd.hdd1 ${ktest_scratch_dev[2]}	\
+	--label=hdd.hdd2 ${ktest_scratch_dev[3]}	\
+	--foreground_target=ssd				\
+	--promote_target=ssd				\
+	--background_target=hdd
+    mount -t bcachefs $(IFS=:; echo "${ktest_scratch_dev[*]}") /mnt
+
+    # read back while the loop runs, after reconcile's moved it to the hdds
+    dd if=/dev/urandom of=/mnt/cold bs=1M count=1024 status=none
+    timeout 300 bcachefs reconcile wait /mnt || true
+
+    mkdir /mnt/fsstress /mnt/small
+    $ktest_deps_dir/xfstests/ltp/fsstress -d /mnt/fsstress -l 0 -n 1000 -p 4 &
+    local pids=($!)
+
+    run_fio_base --name=randrw --rw=randrw --bsrange=4k-256k --filesize=2G	\
+	--time_based --runtime=1200 > /dev/null &
+    pids+=($!)
+
+    fio --name=small --directory=/mnt/small --rw=randwrite --bs=4k		\
+	--size=64M --nrfiles=64 --numjobs=4 --fsync=1				\
+	--time_based --runtime=1200 > /dev/null &
+    pids+=($!)
+
+    (while true; do cat /mnt/cold > /dev/null; done) &
+    pids+=($!)
+
+    sleep 10
+
+    local ret=0
+    freeze_loop 100 || ret=$?
+
+    local p
+    for p in "${pids[@]}"; do
+	pkill -P $p 2>/dev/null || true
+	kill $p 2>/dev/null || true
+    done
+    wait "${pids[@]}" 2>/dev/null || true
+
+    (( ret == 0 )) || return $ret
+
+    local shards=$(awk '/^count:/ {print $2; exit}' /sys/fs/bcachefs/*/time_stats/btree_write_buffer_flush_shard_work)
+    if (( ${shards:-0} == 0 )); then
+	echo "FAILED: no flush was sharded"
+	return 1
+    fi
+    echo "$shards flush shards run"
+    if ! counted data_update_write; then
+	echo "FAILED: no data moved - tiering wasn't exercised"
+	return 1
+    fi
+    if ! counted data_read_promote; then
+	echo "FAILED: no data promoted - tiering wasn't exercised"
+	return 1
+    fi
+
+    bcachefs_umount_and_check "${ktest_scratch_dev[@]}"
+}
+
+main "$@"
