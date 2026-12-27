@@ -3169,14 +3169,14 @@ test_scrub_journal_degraded()
 # Scrub cancellation tests.
 #
 # Cancelling a scrub job means closing its progress fd, which blocks in
-# kthread_stop() until that device's scrub thread notices and drains its
+# Daemon::stop() until that device's scrub thread notices and drains its
 # in-flight reads. The scrub command must issue those closes in parallel
 # on interrupt: serial closes cost the sum of per-device stop latencies.
 #
 # scrub_cancel is the basic single-device test; the parallel_* tests
 # use dm-delay to make per-device stop latency large and controlled,
 # then verify the parallelism property directly (timing, and
-# simultaneous kthread_stop stack samples).
+# simultaneous Daemon::stop() stack samples).
 #
 # The filesystem is the first four scratch devices, the ones wrapped in
 # dm-delay - scrub_delay_devs, not ktest_scratch_dev[@], for anything that
@@ -3428,7 +3428,7 @@ test_scrub_cancel_parallel_timing()
     finish_delayed_scrub
 
     if ((elapsed_ms > 25000)); then
-	echo "ERROR: cancellation took ${elapsed_ms}ms - serial kthread_stop?"
+	echo "ERROR: cancellation took ${elapsed_ms}ms - serial Daemon::stop()?"
 	return 1
     fi
 }
@@ -3474,23 +3474,24 @@ test_scrub_cancel_parallel_stacks()
     kill -INT $scrub_pid
 
     # Sample the scrub process's kernel stacks while it tears down: with
-    # parallel cancellation multiple threads block in kthread_stop() at
-    # once; the serial implementation can never show more than one.
+    # parallel cancellation multiple threads block in Daemon::stop() - its
+    # v0-mangled symbol, 6Daemon4stop - at once; the serial implementation
+    # can never show more than one.
     local max_parallel=0 n
     while kill -0 $scrub_pid 2>/dev/null; do
-	n=$(grep -l kthread_stop /proc/$scrub_pid/task/*/stack 2>/dev/null | wc -l || true)
+	n=$(grep -l 6Daemon4stop /proc/$scrub_pid/task/*/stack 2>/dev/null | wc -l || true)
 	if ((n > max_parallel)); then
 	    max_parallel=$n
 	fi
 	sleep 0.05
     done
     wait $scrub_pid || true
-    echo "max threads simultaneously in kthread_stop: $max_parallel"
+    echo "max threads simultaneously in Daemon::stop(): $max_parallel"
 
     finish_delayed_scrub
 
     if ((max_parallel < 2)); then
-	echo "ERROR: never saw parallel kthread_stop - cancellation is serial"
+	echo "ERROR: never saw parallel Daemon::stop() - cancellation is serial"
 	return 1
     fi
 }
