@@ -317,6 +317,11 @@ bcachefs_mem_in_use()
     # What's grown past bcachefs_mem_baseline()'s: module lifetime allocations
     # - the rcu_free workqueue, made by every Workqueue::new()'s call site -
     # aren't leaks, and nothing but the baseline tells them apart
+    #
+    # allow[]: module lifetime growth at a call site others share, so it's
+    # allowed by size, not by name. The global task list, TASKS: the first
+    # task of no filesystem's - a ThreadWithFile's daemon - makes its first
+    # leaf of slots, and its IDA's first node.
     local base=/tmp/bcachefs-allocinfo-baseline
     [[ -e $base ]] || base=/dev/null
 
@@ -325,9 +330,13 @@ bcachefs_mem_in_use()
 	grep -v "func:\[util::rcu_pending::Seq\]"|
 	grep -v "func:readpage_bio_extend"|
 	awk -v base="$base" '
-	     function site(l) { sub(/^ *[0-9]+ +[0-9]+ +/, "", l); return l }
+	     function site(l) { sub(/^ *[0-9]+ +[0-9]+ +/, "", l); sub(/ +$/, "", l); return l }
+	     BEGIN {
+		 allow["rust:0 [bcachefs] func:data_structures::genradix::Leaf<data_structures::fast_list::Item<util::task::Header>>"] = 512
+		 allow["rust:0 [bcachefs] func:[usize]"] = 8
+	     }
 	     FILENAME == base { was[site($0)] = $1; next }
-	     $1 > was[site($0)] + 0 { print; found = 1 }
+	     $1 > was[site($0)] + allow[site($0)] { print; found = 1 }
 	     END { exit !found }' "$base" -
 }
 
