@@ -1728,4 +1728,116 @@ test_disk_reservation_exclusive()
     bcachefs fsck -ny "${ktest_scratch_dev[@]:0:4}"
 }
 
+# tools#1317 (matthiasgoergens): a nocow write that waited for its nocow lock
+# while a data update moved its extent wrote to the old location, and was lost.
+# Four processes write 4k blocks of a nocow file with O_DIRECT, each to its own
+# blocks, reading every block straight back, while the file's background_target
+# flips so its data keeps moving. The reporter's program.
+build_nocow_lost_write()
+{
+    cat > /tmp/nocow-lost-write.c <<'EOF'
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define BLOCKS	2048
+#define PROCS	4
+#define WORDS	(4096 / sizeof(uint64_t))
+
+static int writer(const char *path, int p, int secs)
+{
+	int fd = open(path, O_RDWR|O_DIRECT);
+	uint64_t *b = aligned_alloc(4096, 4096);
+	static uint64_t gen[BLOCKS];
+	long writes = 0, lost = 0, errs = 0, stale = 0;
+
+	if (fd < 0 || !b) {
+		perror(path);
+		return 2;
+	}
+
+	srand(p + 1);
+	for (time_t end = time(NULL) + secs; time(NULL) < end; writes++) {
+		int i = rand() % (BLOCKS / PROCS) * PROCS + p;
+
+		gen[i]++;
+		for (unsigned k = 0; k < WORDS; k++)
+			b[k] = gen[i];
+		if (pwrite(fd, b, 4096, i * 4096L) != 4096 ||
+		    pread(fd, b, 4096, i * 4096L) != 4096)
+			errs++;
+		else if (b[0] != gen[i]) {
+			if (!lost++)
+				printf("proc %d block %d: wrote %lu, read back %lu\n", p, i,
+				       (unsigned long) gen[i], (unsigned long) b[0]);
+		}
+	}
+
+	fsync(fd);
+	for (int i = p; i < BLOCKS; i += PROCS)
+		if (gen[i] && (pread(fd, b, 4096, i * 4096L) != 4096 || b[0] != gen[i]))
+			stale++;
+
+	printf("proc %d: %ld writes, %ld lost, %ld IO errors, %ld blocks stale at the end\n",
+	       p, writes, lost, errs, stale);
+	return lost || errs || stale;
+}
+
+int main(int argc, char **argv)
+{
+	int secs = argc > 2 ? atoi(argv[2]) : 30, ret = 0, st;
+
+	if (argc < 2)
+		return 2;
+	for (int p = 0; p < PROCS; p++)
+		if (!fork())
+			return writer(argv[1], p, secs);
+	while (wait(&st) > 0)
+		ret |= WIFEXITED(st) ? WEXITSTATUS(st) : 2;
+	return ret;
+}
+EOF
+    gcc -O2 -o /tmp/nocow-lost-write /tmp/nocow-lost-write.c
+}
+
+test_nocow_write_during_move()
+{
+    local devs=("${ktest_scratch_dev[@]:0:2}")
+
+    set_watchdog 120
+    build_nocow_lost_write
+
+    run_quiet "" bcachefs format -f			\
+	--foreground_target=a --background_target=b	\
+	--label=a "${devs[0]}" --label=b "${devs[1]}"
+    mount -t bcachefs "$(join_by : "${devs[@]}")" /mnt
+
+    : > /mnt/f
+    setfattr -n bcachefs.nocow -v 1 /mnt/f
+    dd if=/dev/zero of=/mnt/f bs=1M count=8 conv=notrunc status=none
+    sync
+
+    (
+	while :; do
+	    setfattr -n bcachefs.background_target -v a /mnt/f; sleep 0.5
+	    setfattr -n bcachefs.background_target -v b /mnt/f; sleep 0.5
+	done
+    ) &
+    local flip=$!
+
+    local ret=0
+    /tmp/nocow-lost-write /mnt/f 20 || ret=$?
+    kill $flip; wait $flip || true
+
+    [[ $ret = 0 ]] || { echo "FAIL: nocow writes lost or stale during moves"; exit 1; }
+
+    umount /mnt
+    bcachefs fsck -ny "${devs[@]}"
+}
+
 main $@
