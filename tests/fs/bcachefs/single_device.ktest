@@ -3723,5 +3723,53 @@ test_zero_range_split_folio()
     fi
 }
 
+# tools#1318 (qubitnano): with one copy of the metadata and 4K of an extents
+# leaf unreadable, the mount after the error's noticed never finished. Node
+# scan recorded the leaf though its whole-node read failed; topology repair
+# filled the gap with it, couldn't read it, dropped it, and found the same gap,
+# forever.
+test_btree_leaf_unreadable_mount()
+{
+    ktest_expect_device_errors=1
+    set_watchdog 300
+    local dev=${ktest_scratch_dev[0]} i
+
+    run_quiet "" bcachefs format -f --bucket_size=1M "$dev"
+    mount -t bcachefs "$dev" /mnt
+    for i in $(seq 0 19999); do printf '%08000d' $i > /mnt/file$i; done
+    umount /mnt
+
+    # a leaf from the middle of the files' extents, its first sector; not one
+    # starting an inode number shard - every mount reads those
+    local leaves=($(bcachefs list -m nodes -b extents -l 0 "$dev" 2>/dev/null | awk '
+	/min_key/          { inside = / min_key [0-9]+:[1-9]/ }
+	/ ptr: / && inside { split($3, p, ":"); print p[2] * 2048 + p[3] }'))
+    local leaf=${leaves[${#leaves[@]} / 2]}
+    if [[ -z $leaf ]]; then
+	echo "ERROR: no extents leaf to damage"
+	return 1
+    fi
+
+    # 4K of it unreadable, 4K in
+    local bad=$((leaf + 8)) sz=$(blockdev --getsz "$dev")
+    echo "leaf at sector $leaf, sectors $bad-$((bad + 7)) unreadable"
+    dmsetup create badleaf <<EOF
+0 $bad linear $dev 0
+$bad 8 error
+$((bad + 8)) $((sz - bad - 8)) linear $dev $((bad + 8))
+EOF
+    ktest_defer "umount /mnt 2>/dev/null; dmsetup remove badleaf"
+
+    # the scrub notices it, and flags the btree for repair
+    mount -i -t bcachefs /dev/mapper/badleaf /mnt
+    bcachefs scrub /mnt || true
+    umount /mnt
+
+    echo "mounting again, which repairs the topology"
+    mount -i -t bcachefs /dev/mapper/badleaf /mnt
+    echo "mounted"
+    umount /mnt
+}
+
 
 main "$@"
