@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+#
+# The write buffer's sorted refs not growing with its keys: the resize is best
+# effort, "may fail under memory pressure", and the buffer's to go on at the
+# size it is.
+#
+# Room for more keys was worked out as sorted's capacity, in refs, less the
+# keys' length, in u64s. A key's at least five u64s, so there are often more
+# u64s than refs once sorted hasn't grown: the subtraction underflowed, a panic
+# with overflow checks, in the journal's intake.
+#
+# With kernel fault injection: allocations made by sorted's resize_gfp() fail,
+# and no others do. The metadata device is slow, so that flushes take a while
+# and keys pile up behind them.
+
+# shellcheck source=tests/fs/bcachefs/bcachefs-test-libs.sh
+. "$(dirname "$(readlink -e "${BASH_SOURCE[0]}")")/bcachefs-test-libs.sh"
+
+require-kernel-config DM_DELAY
+require-kernel-config FAULT_INJECTION,FAILSLAB,FAIL_PAGE_ALLOC
+require-kernel-config FAULT_INJECTION_DEBUG_FS,FAULT_INJECTION_STACKTRACE_FILTER
+
+config-mem "${ktest_wb_mem:-4G}"
+config-timeout 400
+config-scratch-devs 4G
+config-scratch-devs 4G
+
+times=1000000000
+
+# @1 100 for all of them, 0 for none
+fail_sorted_resize()
+{
+    local d range
+    range=($(sort /proc/kallsyms |
+	awk '$3 ~ /write_buffer10resize_gfp.*WbKeyRef[A-Za-z0-9_]*$/ && $3 !~ /\.part|\.cold/ { f = 1; print $1; next } f { print $1; f = 0 }'))
+    if (( ${#range[@]} != 2 )); then
+	echo "NOT ARMED: no resize_gfp::<WbKeyRef>() in kallsyms: ${#range[@]}"
+	return 1
+    fi
+    for d in /sys/kernel/debug/failslab /sys/kernel/debug/fail_page_alloc; do
+	echo 0 > $d/probability
+	echo "0x${range[0]}" > $d/require-start
+	echo "0x${range[1]}" > $d/require-end
+	echo 32 > $d/stacktrace-depth
+	echo N > $d/ignore-gfp-wait
+	[[ ! -e $d/ignore-gfp-highmem ]] || echo N > $d/ignore-gfp-highmem
+	[[ ! -e $d/min-order ]] || echo 0 > $d/min-order
+	echo 1 > $d/interval
+	echo 0 > $d/verbose
+	# counted down, for failed()
+	(( ! $1 )) || echo $times > $d/times
+	echo "$1" > $d/probability
+    done
+}
+
+failed()
+{
+    echo $(( 2 * times - $(< /sys/kernel/debug/failslab/times) - $(< /sys/kernel/debug/fail_page_alloc/times) ))
+}
+
+oopsed()
+{
+    (( $(dmesg | grep -cE 'kernel BUG|Oops|panicked at' || true) ))
+}
+
+test_write_buffer_sorted_alloc()
+{
+    set_watchdog 300
+    sysctl -q kernel.panic_on_oops=0
+    local ssd=${ktest_scratch_dev[0]} hdd=${ktest_scratch_dev[1]} i pid n
+    modprobe dm-delay
+    dmsetup create meta --table "0 $(blockdev --getsz "$ssd") delay $ssd 0 5 $ssd 0 5"
+
+    run_quiet "" bcachefs format -f --errors=continue --metadata_target=ssd --foreground_target=hdd \
+	--label=ssd /dev/mapper/meta --label=hdd "$hdd"
+    mount -t bcachefs "/dev/mapper/meta:$hdd" /mnt
+    truncate -s 2G /mnt/f
+
+    # before there's been a reason to grow it
+    fail_sorted_resize 100
+    fio --name=w --filename=/mnt/f --direct=1 --ioengine=libaio --iodepth=64 --numjobs=4 --bs=4k \
+	--rw=randwrite --size=2G --time_based --runtime=${ktest_wb_secs:-60} --minimal > /dev/null &
+    pid=$!
+    for (( i = 0; ; i++ )); do
+	if oopsed; then
+	    fail_sorted_resize 0
+	    dmesg | grep -aE 'panicked at|attempt to|kernel BUG|RIP: 0010|Comm:' | awk '!s[$0]++' | head -8
+	    echo "ERROR: panicked with $(failed) allocations of sorted failed"
+	    return 1
+	fi
+	kill -0 $pid 2> /dev/null || break
+	(( i % 50 )) || echo "sorted resizes failed: $(failed)"
+	sleep 0.2
+    done
+    wait $pid
+    n=$(failed)
+    awk '/^[a-z_]+$/ { b = $1 } $1 == "sorted:" || /flushing keys/ { print b ": " $0 }' /sys/fs/bcachefs/*-*/internal/btree_write_buffer
+    fail_sorted_resize 0
+    if (( ! n )); then
+	echo "NOT ARMED: no allocation of sorted was made to fail"
+	return 1
+    fi
+    echo "sorted resizes failed: $n, and it went on"
+    sync
+    umount /mnt
+    bcachefs fsck -ny "/dev/mapper/meta" "$hdd"
+    dmsetup remove --retry meta
+}
+
+main "$@"
