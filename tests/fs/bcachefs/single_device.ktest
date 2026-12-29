@@ -3723,15 +3723,11 @@ test_zero_range_split_folio()
     fi
 }
 
-# tools#1318 (qubitnano): with one copy of the metadata and 4K of an extents
-# leaf unreadable, the mount after the error's noticed never finished. Node
-# scan recorded the leaf though its whole-node read failed; topology repair
-# filled the gap with it, couldn't read it, dropped it, and found the same gap,
-# forever.
-test_btree_leaf_unreadable_mount()
+# A filesystem on /dev/mapper/badleaf with 4K of an extents leaf unreadable,
+# 4K into the node: 20,000 files, so a leaf from the middle of their extents -
+# not one starting an inode number shard, which every mount reads.
+fs_with_unreadable_extents_leaf()
 {
-    ktest_expect_device_errors=1
-    set_watchdog 300
     local dev=${ktest_scratch_dev[0]} i
 
     run_quiet "" bcachefs format -f --bucket_size=1M "$dev"
@@ -3739,8 +3735,6 @@ test_btree_leaf_unreadable_mount()
     for i in $(seq 0 19999); do printf '%08000d' $i > /mnt/file$i; done
     umount /mnt
 
-    # a leaf from the middle of the files' extents, its first sector; not one
-    # starting an inode number shard - every mount reads those
     local leaves=($(bcachefs list -m nodes -b extents -l 0 "$dev" 2>/dev/null | awk '
 	/min_key/          { inside = / min_key [0-9]+:[1-9]/ }
 	/ ptr: / && inside { split($3, p, ":"); print p[2] * 2048 + p[3] }'))
@@ -3750,7 +3744,6 @@ test_btree_leaf_unreadable_mount()
 	return 1
     fi
 
-    # 4K of it unreadable, 4K in
     local bad=$((leaf + 8)) sz=$(blockdev --getsz "$dev")
     echo "leaf at sector $leaf, sectors $bad-$((bad + 7)) unreadable"
     dmsetup create badleaf <<EOF
@@ -3759,6 +3752,18 @@ $bad 8 error
 $((bad + 8)) $((sz - bad - 8)) linear $dev $((bad + 8))
 EOF
     ktest_defer "umount /mnt 2>/dev/null; dmsetup remove badleaf"
+}
+
+# tools#1318 (qubitnano): with one copy of the metadata and 4K of an extents
+# leaf unreadable, the mount after the error's noticed never finished. Node
+# scan recorded the leaf though its whole-node read failed; topology repair
+# filled the gap with it, couldn't read it, dropped it, and found the same gap,
+# forever.
+test_btree_leaf_unreadable_mount()
+{
+    ktest_expect_device_errors=1
+    set_watchdog 300
+    fs_with_unreadable_extents_leaf
 
     # the scrub notices it, and flags the btree for repair
     mount -i -t bcachefs /dev/mapper/badleaf /mnt
@@ -3771,5 +3776,25 @@ EOF
     umount /mnt
 }
 
+# tools#1319 (qubitnano): a scrub that ended on an error - here the walk's
+# lookup of an extent in an unreadable leaf - said complete, and exited 0.
+test_scrub_ends_on_error_reports_it()
+{
+    ktest_expect_device_errors=1
+    set_watchdog 300
+    fs_with_unreadable_extents_leaf
+
+    mount -i -t bcachefs /dev/mapper/badleaf /mnt
+    local rc=0 out
+    out=$(bcachefs scrub /mnt) || rc=$?
+    echo "$out"
+    echo "scrub exit code: $rc"
+    umount /mnt
+
+    if (((rc & 1) == 0)) || ! grep -w error <<< "$out" > /dev/null; then
+	echo "ERROR: a scrub that ended on an error didn't say so"
+	return 1
+    fi
+}
 
 main "$@"
