@@ -867,6 +867,14 @@ wait_nr_unlinked_subvols()
     return 1
 }
 
+# bcachefs scrub's exit bits: 1 an error, then one per class of what it found
+SCRUB_CORRECTED=2
+SCRUB_LOST=4
+SCRUB_UNVERIFIED=8
+SCRUB_UNAVAILABLE=16
+SCRUB_REPAIR_FAILED=32
+SCRUB_UNCORRECTED=$((SCRUB_LOST | SCRUB_UNVERIFIED | SCRUB_UNAVAILABLE | SCRUB_REPAIR_FAILED))
+
 # On-disk corruption injection: parse physical pointer locations out of
 # bkey listings (bcachefs list / list_journal), then overwrite them on
 # the raw device. Used by the scrub corruption tests.
@@ -893,6 +901,26 @@ bcachefs_ptr_sectors()
 			break
 		    }
 	    }
+	}'
+}
+
+# btree_leaf_mid_sectors <btree> <bucket_size_sectors> <dev_idx> <dev>...
+#
+# For each leaf of <btree> that's written 16 sectors or more, the sector half
+# way into it, on member device <dev_idx>.
+btree_leaf_mid_sectors()
+{
+    local btree=$1 bsz=$2 dev=$3
+    shift 3
+    bcachefs list -m nodes -b "$btree" -l 0 "$@" 2>/dev/null | awk -v bsz="$bsz" -v dev="$dev" '
+	{ for (i = 1; i < NF; i++) if ($i == "written") w = $(i + 1) }
+	/ ptr: / && w >= 16 {
+	    for (i = 1; i <= NF; i++)
+		if ($i ~ /^[0-9]+:[0-9]+:[0-9]+$/) {
+		    split($i, p, ":")
+		    if (p[1] == dev)
+			print p[2] * bsz + p[3] + int(w / 2)
+		}
 	}'
 }
 

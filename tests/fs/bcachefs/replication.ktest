@@ -3550,7 +3550,7 @@ test_scrub_corrupt_single_replica()
     echo "scrub exit code: $rc"
     umount /mnt
 
-    if (((rc & 4) == 0)); then
+    if (((rc & SCRUB_LOST) == 0)); then
 	echo "ERROR: scrub did not report uncorrectable errors"
 	return 1
     fi
@@ -3714,7 +3714,7 @@ test_read_corrupt_inline_on_disk()
     echo "scrub exit code: $rc"
     umount /mnt
 
-    if (((rc & 4) == 0)); then
+    if (((rc & SCRUB_LOST) == 0)); then
 	echo "ERROR: scrub did not report the inline data as uncorrectable"
 	return 1
     fi
@@ -3741,6 +3741,88 @@ extent_replica_locations()
 		    }
 	    }
 	}'
+}
+
+# Replicated data, its replica on one drive bad and the other drive missing:
+# what may be the good copy is offline - unavailable, not lost.
+test_scrub_corrupt_replicated_degraded()
+{
+    ktest_expect_device_errors=1
+    set_watchdog 300
+
+    local devs=("${ktest_scratch_dev[0]}" "${ktest_scratch_dev[1]}")
+    run_quiet "" bcachefs format -f --replicas=2 --bucket_size=${BUCKET_SIZE_KB}k "${devs[@]}"
+    mount -t bcachefs "$(join_by : "${devs[@]}")" /mnt
+    dd if=/dev/urandom of=/mnt/testfile bs=1M count=16 oflag=direct
+    cp /mnt/testfile /root/scrub-orig
+    sync
+    umount /mnt
+
+    local nr=$(bcachefs list -b extents "${devs[@]}" |
+	bcachefs_ptr_sectors $BUCKET_SIZE_SECTORS 0 | head -8 |
+	bcachefs_corrupt_sectors "${devs[0]}")
+    if ((nr == 0)); then
+	echo "ERROR: found no extent locations to corrupt"
+	return 1
+    fi
+
+    mount -i -t bcachefs -o degraded "${devs[0]}" /mnt
+    local rc=0
+    bcachefs scrub "${devs[0]}" || rc=$?
+    echo "scrub exit code, the other drive missing: $rc"
+    umount /mnt
+
+    if (((rc & SCRUB_UNAVAILABLE) == 0 || (rc & (SCRUB_LOST | SCRUB_CORRECTED)) != 0)); then
+	echo "ERROR: extents whose good replica may be on the missing drive weren't counted unavailable"
+	return 1
+    fi
+
+    mount -t bcachefs "$(join_by : "${devs[@]}")" /mnt
+    rc=0
+    bcachefs scrub "${devs[0]}" || rc=$?
+    echo "scrub with both drives, exit code: $rc"
+    if (((rc & SCRUB_CORRECTED) == 0 || (rc & SCRUB_UNCORRECTED) != 0)); then
+	echo "ERROR: with both drives, the bad replicas weren't corrected"
+	return 1
+    fi
+    cmp /mnt/testfile /root/scrub-orig
+    umount /mnt
+}
+
+# A btree node with a bad replica and a good one is repaired - corrected, not
+# unverified: it isn't cached, so scrub reads the other replica to know there's
+# a good copy.
+test_scrub_btree_node_replicated()
+{
+    ktest_expect_device_errors=1
+    set_watchdog 300
+
+    local devs=("${ktest_scratch_dev[0]}" "${ktest_scratch_dev[1]}") i
+    run_quiet "" bcachefs format -f --metadata_replicas=2 --bucket_size=1M "${devs[@]}"
+    mount -t bcachefs "$(join_by : "${devs[@]}")" /mnt
+    mkdir /mnt/d
+    for i in $(seq 0 19999); do echo $i > /mnt/d/file$i; done
+    umount /mnt
+
+    local bad=($(btree_leaf_mid_sectors dirents 2048 0 "${devs[@]}"))
+    if (( ${#bad[@]} < 3 )); then
+	echo "ERROR: no dirents leaf to damage"
+	return 1
+    fi
+    local sector=${bad[${#bad[@]} / 2]}
+    echo "corrupting 4K of a dirents leaf's replica on ${devs[0]}, at sector $sector"
+    echo $sector | bcachefs_corrupt_sectors "${devs[0]}" > /dev/null
+
+    mount -t bcachefs "$(join_by : "${devs[@]}")" /mnt
+    local rc=0
+    bcachefs scrub "${devs[0]}" || rc=$?
+    echo "scrub exit code: $rc"
+    umount /mnt
+
+    if (((rc & SCRUB_CORRECTED) == 0 || (rc & SCRUB_UNCORRECTED) != 0)); then
+	echo "ERROR: a node with a good replica wasn't counted corrected"
+	return 1
+    fi
 }
 
 test_scrub_corrupt_replicated()
@@ -3801,11 +3883,11 @@ test_scrub_corrupt_replicated()
 	rc=$((rc | drc))
     done
 
-    if (((rc & 2) == 0)); then
+    if (((rc & SCRUB_CORRECTED) == 0)); then
 	echo "ERROR: scrub did not report corrected errors"
 	return 1
     fi
-    if (((rc & 4) != 0)); then
+    if (((rc & SCRUB_UNCORRECTED) != 0)); then
 	echo "ERROR: scrub reported uncorrectable errors with a good replica present"
 	return 1
     fi
@@ -3902,17 +3984,46 @@ test_scrub_corrupt_ec_data()
     bcachefs scrub ${ktest_scratch_dev[$tdev]} || rc=$?
     echo "scrub exit code: $rc"
 
-    if (((rc & 2) == 0)); then
+    if (((rc & SCRUB_CORRECTED) == 0)); then
 	echo "ERROR: scrub did not report corrected errors"
 	return 1
     fi
-    if (((rc & 4) != 0)); then
+    if (((rc & SCRUB_UNCORRECTED) != 0)); then
 	echo "ERROR: scrub reported uncorrectable errors despite EC redundancy"
 	return 1
     fi
 
     cmp /mnt/testfile /root/scrub-orig
     bcachefs_umount_and_check "${ktest_scratch_dev[@]}"
+}
+
+# Two data blocks of a stripe with one parity bad: it can't be reconstructed,
+# and the extents in them are taken out of the stripe - lost, which scrub
+# counted as repaired.
+test_scrub_corrupt_ec_two_data_blocks()
+{
+    ktest_expect_device_errors=1
+    set_watchdog 300
+
+    setup_ec_corrupt
+
+    local tdev tsector odev osector
+    read -r tdev tsector <<< "$(stripe_block 0)"
+    read -r odev osector <<< "$(stripe_block 1)"
+    echo "corrupting stripe data blocks 0, on dev $tdev, and 1, on dev $odev"
+    echo "$tsector" | bcachefs_corrupt_sectors ${ktest_scratch_dev[$tdev]} > /dev/null
+    echo "$osector" | bcachefs_corrupt_sectors ${ktest_scratch_dev[$odev]} > /dev/null
+
+    mount -t bcachefs "$(join_by : "${ktest_scratch_dev[@]}")" /mnt
+    local rc=0
+    bcachefs scrub ${ktest_scratch_dev[$tdev]} || rc=$?
+    echo "scrub exit code: $rc"
+    umount /mnt
+
+    if (((rc & SCRUB_CORRECTED) != 0 || (rc & SCRUB_LOST) == 0)); then
+	echo "ERROR: blocks the stripe can't be reconstructed from weren't counted lost"
+	return 1
+    fi
 }
 
 test_scrub_corrupt_ec_parity()
@@ -3942,11 +4053,11 @@ test_scrub_corrupt_ec_parity()
     echo "scrub exit code: $rc"
     umount /mnt
 
-    if (((rc & 2) == 0)); then
+    if (((rc & SCRUB_CORRECTED) == 0)); then
 	echo "ERROR: scrub did not repair parity block corruption"
 	return 1
     fi
-    if (((rc & 4) != 0)); then
+    if (((rc & SCRUB_UNCORRECTED) != 0)); then
 	echo "ERROR: scrub reported parity corruption as uncorrectable" \
 	     "despite intact data blocks"
 	return 1
@@ -3976,7 +4087,7 @@ scrub_clean_with_every_dev()
     local rc=0
     bcachefs scrub "$1" || rc=$?
     echo "scrub with every drive back, exit code: $rc"
-    if (((rc & 4) != 0)); then
+    if (((rc & SCRUB_UNCORRECTED) != 0)); then
 	echo "ERROR: uncorrectable with every drive back"
 	return 1
     fi
@@ -4014,7 +4125,7 @@ test_scrub_corrupt_ec_data_degraded()
     bcachefs scrub ${ktest_scratch_dev[$tdev]} || rc=$?
     echo "degraded scrub exit code: $rc"
     umount /mnt
-    if (((rc & 2) != 0 || (rc & 4) == 0)); then
+    if (((rc & SCRUB_CORRECTED) != 0 || (rc & SCRUB_UNAVAILABLE) == 0)); then
 	echo "ERROR: a block that can't be reconstructed with a drive missing wasn't counted uncorrected"
 	return 1
     fi
@@ -4047,7 +4158,7 @@ test_scrub_corrupt_ec_data_degraded_finishes()
     echo "scrub exit code, with a drive missing: $rc"
     umount /mnt
 
-    if (((rc & 4) == 0)); then
+    if (((rc & SCRUB_UNAVAILABLE) == 0)); then
 	echo "ERROR: a block that can't be reconstructed with a drive missing wasn't counted uncorrected"
 	return 1
     fi
@@ -4097,7 +4208,7 @@ test_scrub_corrupt_ec_data_read_errors()
     umount /mnt
     dmsetup remove --retry ecreaderr
 
-    if (((rc & 2) != 0 || (rc & 4) == 0)); then
+    if (((rc & SCRUB_CORRECTED) != 0 || (rc & SCRUB_UNAVAILABLE) == 0)); then
 	echo "ERROR: a block that can't be reconstructed for another's IO errors wasn't counted uncorrected"
 	return 1
     fi
@@ -4182,7 +4293,7 @@ test_scrub_corrupt_ec_parity_degraded()
     bcachefs scrub ${ktest_scratch_dev[$tdev]} || rc2=$?
     echo "degraded scrub exit codes: $rc, then $rc2"
     umount /mnt
-    if (((rc & 2) != 0 && rc2 != 0)); then
+    if (((rc & SCRUB_CORRECTED) != 0 && rc2 != 0)); then
 	echo "ERROR: scrub counted the block corrected, and the next scrub found it bad again"
 	return 1
     fi
@@ -4231,7 +4342,7 @@ test_scrub_corrupt_ec_parity_missing_parity()
     echo "scrub exit codes, a drive short: $rc, then $rc2"
     umount /mnt
 
-    if (((rc & 2) != 0 || (rc & 4) == 0)); then
+    if (((rc & SCRUB_CORRECTED) != 0 || (rc & SCRUB_UNAVAILABLE) == 0)); then
 	echo "ERROR: the block, which can't be repaired a drive short, wasn't counted uncorrected"
 	return 1
     fi
@@ -4408,11 +4519,11 @@ test_scrub_corrupt_ec_unreferenced()
     local rc=0 failed=0
     bcachefs scrub ${ktest_scratch_dev[$vdev]} || rc=$?
     echo "scrub exit code: $rc"
-    if (((rc & 4) != 0)); then
+    if (((rc & SCRUB_UNCORRECTED) != 0)); then
 	echo "ERROR: scrub found the unreferenced corruption but left it"
 	echo "       uncorrected, and reconstructing block 1 still reads it"
 	failed=1
-    elif (((rc & 2) == 0)); then
+    elif (((rc & SCRUB_CORRECTED) == 0)); then
 	echo "ERROR: scrub reported no corrected errors with sectors"
 	echo "       $off-$((end - 1)) of stripe $stripe block 0 (dev $vdev) corrupt"
 	failed=1

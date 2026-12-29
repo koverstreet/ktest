@@ -3797,4 +3797,82 @@ test_scrub_ends_on_error_reports_it()
     fi
 }
 
+# tools#1316 (windwerfer): with one copy of the metadata, a dirents leaf that
+# fails its checksum is read as is, and scrub rewrote it and counted it
+# repaired - with no good copy to repair it from. It's unverified.
+test_scrub_btree_node_one_copy_unverified()
+{
+    ktest_expect_device_errors=1
+    set_watchdog 300
+
+    local dev=${ktest_scratch_dev[0]} i
+    run_quiet "" bcachefs format -f --bucket_size=1M "$dev"
+    mount -t bcachefs "$dev" /mnt
+    mkdir /mnt/d
+    for i in $(seq 0 19999); do echo $i > /mnt/d/file$i; done
+    umount /mnt
+
+    local sector
+    sector=$(dirents_leaf_to_damage "$dev") || return 1
+    echo "corrupting 4K of a dirents leaf at sector $sector"
+    echo $sector | bcachefs_corrupt_sectors "$dev" > /dev/null
+
+    mount -t bcachefs "$dev" /mnt
+    local rc=0
+    bcachefs scrub /mnt || rc=$?
+    echo "scrub exit code: $rc"
+    umount /mnt
+
+    if (((rc & SCRUB_CORRECTED) != 0 || (rc & SCRUB_UNVERIFIED) == 0)); then
+	echo "ERROR: a node rewritten from its only copy, read as is, wasn't counted unverified"
+	return 1
+    fi
+}
+
+# A sector inside a dirents leaf of the filesystem on $1, from the middle of
+# them - its 20,000 files' directory has many
+dirents_leaf_to_damage()
+{
+    local bad=($(btree_leaf_mid_sectors dirents 2048 0 "$1"))
+    if (( ${#bad[@]} < 3 )); then
+	echo "ERROR: no dirents leaf to damage" >&2
+	return 1
+    fi
+    echo ${bad[${#bad[@]} / 2]}
+}
+
+# One copy of the metadata, and a dirents leaf's replica goes bad while the node
+# is in the cache, read when it was good: scrub's rewrite is of that, so it's
+# corrected.
+test_scrub_btree_node_one_copy_cached()
+{
+    ktest_expect_device_errors=1
+    set_watchdog 300
+
+    local dev=${ktest_scratch_dev[0]} i
+    run_quiet "" bcachefs format -f --bucket_size=1M "$dev"
+    mount -t bcachefs "$dev" /mnt
+    mkdir /mnt/d
+    for i in $(seq 0 19999); do echo $i > /mnt/d/file$i; done
+    umount /mnt
+
+    local sector
+    sector=$(dirents_leaf_to_damage "$dev") || return 1
+
+    mount -t bcachefs "$dev" /mnt
+    ls /mnt/d > /dev/null
+    echo "corrupting 4K of a dirents leaf at sector $sector, the node cached"
+    dd if=/dev/urandom of="$dev" bs=512 seek="$sector" count=8 oflag=direct conv=notrunc status=none
+
+    local rc=0
+    bcachefs scrub /mnt || rc=$?
+    echo "scrub exit code: $rc"
+    umount /mnt
+
+    if (((rc & SCRUB_CORRECTED) == 0 || (rc & SCRUB_UNCORRECTED) != 0)); then
+	echo "ERROR: a node rewritten from a good copy in the cache wasn't counted corrected"
+	return 1
+    fi
+}
+
 main "$@"

@@ -216,10 +216,10 @@ do_scrub_poisoned_moved()
     local extents=$(bcachefs list -b extents ${ktest_scratch_dev[0]})
     grep -q poisoned <<< "$extents"
 
-    # exit status bit 2 (4): uncorrected errors
+    # the poisoned extents: lost
     local ret=0
     bcachefs scrub /mnt || ret=$?
-    if (( !(ret & 4) )); then
+    if (( !(ret & SCRUB_LOST) )); then
 	echo "ERROR: scrub reported no uncorrected errors (exit $ret), but ${#lost[@]} files are unreadable"
 	exit 1
     fi
