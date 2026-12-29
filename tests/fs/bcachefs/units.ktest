@@ -65,6 +65,7 @@ list_tests()
     echo snapshots
     echo bkey_buf
     echo cuckoo
+    echo workqueue_flush
 }
 
 main "$@"

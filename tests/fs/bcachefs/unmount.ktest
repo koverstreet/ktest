@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+#
+# Unmounting, and unloading the module: what a filesystem's teardown waits
+# on, which must be its own.
+#
+# test_module_unload: the module unloads after its frees: what's freed on the
+#   free queue has run before the caches it frees into go (tools#1325: the
+#   barrier there is a flush of the queue, unmount waiting on nothing of it).
+
+# shellcheck source=tests/fs/bcachefs/bcachefs-test-libs.sh
+. "$(dirname "$(readlink -e "${BASH_SOURCE[0]}")")/bcachefs-test-libs.sh"
+
+config-scratch-devs 4G
+
+test_module_unload()
+{
+    set_watchdog 120
+
+    run_quiet "" bcachefs format -f ${ktest_scratch_dev[0]}
+    mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
+    dd if=/dev/urandom of=/mnt/data bs=1M count=16 status=none
+    sync
+    local sum i
+    sum=$(md5sum < /mnt/data)
+    for i in {1..4}; do
+	bcachefs scrub /mnt > /dev/null
+    done
+    umount /mnt
+
+    rmmod bcachefs
+    modprobe bcachefs
+
+    mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
+    [[ $(md5sum < /mnt/data) == "$sum" ]]
+    umount /mnt
+    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+}
+
+main "$@"
