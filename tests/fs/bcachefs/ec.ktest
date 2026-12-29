@@ -44,6 +44,51 @@ test_ec_small()
     bcachefs_umount_and_check "${ktest_scratch_dev[@]}"
 }
 
+# Each stripe key exactly as long as its value: 8M buckets on five devices make
+# a value past a quarter of a key, which a new stripe was once built four times
+# over - an oops on the first stripe, and the smaller ones written oversized.
+test_ec_stripe_key_size()
+{
+    set_watchdog 300
+
+    run_quiet "" bcachefs format -f		\
+	--erasure_code				\
+	--replicas=2				\
+	--bucket_size=8M			\
+	"${ktest_scratch_dev[@]}"
+    devs="$(join_by : "${ktest_scratch_dev[@]}")"
+
+    mount -t bcachefs $devs /mnt
+    dd if=/dev/urandom of=/mnt/foo bs=1M count=512 oflag=direct status=none
+    umount /mnt
+
+    bcachefs list -b stripes "${ktest_scratch_dev[@]}" > /tmp/stripes
+    local nr
+    nr=$(grep -c 'type stripe' /tmp/stripes || true)
+    echo "$nr stripes"
+    if (( nr == 0 )); then
+	echo "ERROR: no stripes made"
+	exit 1
+    fi
+
+    # u64s: the key's header, 5, and the value - its head, 8 bytes, then per
+    # block a pointer, 8, its checksums, 4 each (crc32c), and a u16 count
+    awk '/type stripe/ {
+	for (i = 1; i <= NF; i++) {
+	    if ($i == "u64s")	 u64s = $(i + 1)
+	    if ($i == "sectors") sectors = $(i + 1)
+	    if ($i == "blocks")	 { split($(i + 1), b, ":"); n = b[1] + b[2] }
+	    if ($i == "gran")	 gran = $(i + 1)
+	}
+	per_dev = int((sectors + gran - 1) / gran)
+	want = 5 + int((8 + n * (8 + 2 + per_dev * 4) + 7) / 8)
+	if (u64s != want) { print "ERROR: " $0 " - want u64s " want; bad = 1 }
+    }
+    END { exit bad }' /tmp/stripes
+
+    bcachefs fsck -n "${ktest_scratch_dev[@]}"
+}
+
 test_ec_umount()
 {
     set_watchdog 180
