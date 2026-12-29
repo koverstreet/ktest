@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+#
+# readdir's walk of a directory is one transaction attempt.
+#
+# test_readdir_many_subvolumes: a directory of 1100 snapshots - each entry a
+#   subvolume, whose root readdir looks up - lists whole (tools#1327: the
+#   lookups' paths were kept for the rest of the walk, and overflowed the
+#   transaction's 1024).
+
+# shellcheck source=tests/fs/bcachefs/bcachefs-test-libs.sh
+. "$(dirname "$(readlink -e "${BASH_SOURCE[0]}")")/bcachefs-test-libs.sh"
+
+config-scratch-devs 4G
+
+test_readdir_many_subvolumes()
+{
+    set_watchdog 900
+    local nr=1100 i
+
+    run_quiet "" bcachefs format -f ${ktest_scratch_dev[0]}
+    mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
+    mkdir /mnt/snaps
+
+    for ((i = 1; i <= nr; i++)); do
+	bcachefs subvolume snapshot -r /mnt /mnt/snaps/$i > /dev/null
+    done
+
+    local listed
+    listed=$(timeout 120 ls -U /mnt/snaps | wc -l)
+    echo "$nr snapshots, ls listed $listed"
+    if ((listed != nr)); then
+	echo "ERROR: ls listed $listed of $nr"
+	exit 1
+    fi
+
+    umount /mnt
+    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+}
+
+main "$@"
