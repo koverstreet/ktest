@@ -4059,6 +4059,52 @@ test_scrub_corrupt_ec_data_degraded_finishes()
     scrub_clean_with_every_dev ${ktest_scratch_dev[$tdev]}
 }
 
+# tools#1331 (qubitnano): scrub_corrupt_ec_data_degraded, but the other data
+# drive isn't missing: its block gives IO errors, as from a bad cable, that
+# then go away. Scrub took both blocks out of the stripe, so the bad one
+# couldn't be reconstructed after that; it has to leave the stripe whole.
+test_scrub_corrupt_ec_data_read_errors()
+{
+    ktest_expect_device_errors=1
+    ktest_expect_sb_errors="stripe_read_csum_err|stripe_reconstruct_failed|blk_sts_ioerr|data_read_(io|csum)_err(_recovered)?"
+    set_watchdog 300
+
+    setup_ec_corrupt
+
+    local tdev tsector edev esector
+    read -r tdev tsector <<< "$(stripe_block 0)"
+    read -r edev esector <<< "$(stripe_block 1)"
+    echo "corrupting stripe data block 0 on dev $tdev, with IO errors from block 1, on dev $edev"
+    echo "$tsector" | bcachefs_corrupt_sectors ${ktest_scratch_dev[$tdev]} > /dev/null
+
+    local raw=${ktest_scratch_dev[$edev]} end=$((esector + BUCKET_SIZE_SECTORS))
+    local devs=("${ktest_scratch_dev[@]}")
+    # last first: unmounted, then removed
+    ktest_defer 'dmsetup remove --retry ecreaderr > /dev/null 2>&1'
+    ktest_defer 'umount /mnt 2> /dev/null'
+    dmsetup create ecreaderr <<-ZZ
+	0 $esector linear $raw 0
+	$esector $BUCKET_SIZE_SECTORS error
+	$end $(($(blockdev --getsz $raw) - end)) linear $raw $end
+	ZZ
+    devs[$edev]=/dev/mapper/ecreaderr
+
+    # -i: mount.bcachefs would find $raw, which is the same device
+    mount -i -t bcachefs "$(join_by : "${devs[@]}")" /mnt
+    local rc=0
+    bcachefs scrub ${ktest_scratch_dev[$tdev]} || rc=$?
+    echo "scrub exit code, with IO errors from another drive: $rc"
+    umount /mnt
+    dmsetup remove --retry ecreaderr
+
+    if (((rc & 2) != 0 || (rc & 4) == 0)); then
+	echo "ERROR: a block that can't be reconstructed for another's IO errors wasn't counted uncorrected"
+	return 1
+    fi
+
+    scrub_clean_with_every_dev ${ktest_scratch_dev[$tdev]}
+}
+
 # tools#1320 (qubitnano): with two parities and a data drive missing, scrub
 # narrowed the stripe to repair a bad parity block, counted it corrected, and
 # left the rest to reconcile, which never picked the stripe up: the next scrub
