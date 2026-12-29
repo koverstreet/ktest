@@ -4105,6 +4105,51 @@ test_scrub_corrupt_ec_data_read_errors()
     scrub_clean_with_every_dev ${ktest_scratch_dev[$tdev]}
 }
 
+# A stripe block that can't be read - IO errors from the drive being scrubbed:
+# scrub skipped it, neither repairing nor counting it. It's repaired as one
+# that fails its checksums is, the block rewritten elsewhere.
+test_scrub_ec_block_unreadable()
+{
+    ktest_expect_device_errors=1
+    ktest_expect_sb_errors="stripe_read_csum_err|blk_sts_ioerr|data_read_(io|csum)_err(_recovered)?"
+    set_watchdog 300
+
+    setup_ec_corrupt
+
+    local tdev tsector
+    read -r tdev tsector <<< "$(stripe_block 0)"
+    echo "IO errors from stripe data block 0, on dev $tdev"
+
+    local raw=${ktest_scratch_dev[$tdev]} end=$((tsector + BUCKET_SIZE_SECTORS))
+    local devs=("${ktest_scratch_dev[@]}")
+    # last first: unmounted, then removed
+    ktest_defer 'dmsetup remove --retry ecblockerr > /dev/null 2>&1'
+    ktest_defer 'umount /mnt 2> /dev/null'
+    dmsetup create ecblockerr <<-ZZ
+	0 $tsector linear $raw 0
+	$tsector $BUCKET_SIZE_SECTORS error
+	$end $(($(blockdev --getsz $raw) - end)) linear $raw $end
+	ZZ
+    devs[$tdev]=/dev/mapper/ecblockerr
+
+    # -i: mount.bcachefs would find $raw, which is the same device
+    mount -i -t bcachefs "$(join_by : "${devs[@]}")" /mnt
+    local rc=0 rc2=0
+    bcachefs scrub /dev/mapper/ecblockerr || rc=$?
+    bcachefs scrub /dev/mapper/ecblockerr || rc2=$?
+    echo "scrub exit codes, the block unreadable: $rc, then $rc2"
+    cmp /mnt/testfile /root/scrub-orig
+    umount /mnt
+    dmsetup remove --retry ecblockerr
+
+    if ((rc != 2 || rc2 != 0)); then
+	echo "ERROR: the unreadable block wasn't repaired, or the next scrub found it again"
+	return 1
+    fi
+
+    bcachefs fsck -ny "${ktest_scratch_dev[@]}"
+}
+
 # tools#1320 (qubitnano): with two parities and a data drive missing, scrub
 # narrowed the stripe to repair a bad parity block, counted it corrected, and
 # left the rest to reconcile, which never picked the stripe up: the next scrub
