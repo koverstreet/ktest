@@ -716,6 +716,58 @@ test_late_device_rejoins_a_degraded_mount()
     umount /mnt
 }
 
+# The same on a read-only mount (tools#1326): the device rejoins for reads,
+# and what writes waits for the remount read-write, which makes it a writable
+# member.
+test_device_online_read_only_degraded()
+{
+    set_watchdog 180
+
+    run_quiet "" bcachefs format -f --replicas=2	\
+	${ktest_scratch_dev[0]}			\
+	${ktest_scratch_dev[1]}
+    local fs_uuid=$(bcachefs show-super ${ktest_scratch_dev[0]} |
+		    awk '$1 == "External" { print $3 }')
+
+    mount -t bcachefs UUID=$fs_uuid /mnt
+    dd if=/dev/urandom of=/mnt/foo bs=1M count=8 status=none
+    local sum=$(md5sum < /mnt/foo)
+    umount /mnt
+
+    scratch_dev_unplug 1
+    mount -t bcachefs -o ro,degraded=yes,missing_dev_timeout=1 UUID=$fs_uuid /mnt
+    if ! mounted_a_device_short /mnt; then
+	echo "mounted with both devices present - the unplug did not take"
+	exit 1
+    fi
+
+    scratch_dev_plug 1
+    udevadm settle
+    local i
+    for i in $(seq 5); do
+	mounted_a_device_short /mnt || break
+	sleep 1
+    done
+    mounted_a_device_short /mnt && bcachefs device online ${ktest_scratch_dev[1]}
+
+    if mounted_a_device_short /mnt; then
+	echo "the device came back but never rejoined the read-only filesystem"
+	bcachefs fs usage /mnt
+	exit 1
+    fi
+    if [[ $(md5sum < /mnt/foo) != $sum ]]; then
+	echo "/mnt/foo reads back changed on the read-only mount"
+	exit 1
+    fi
+
+    mount -o remount,rw /mnt
+    dd if=/dev/urandom of=/mnt/bar bs=1M count=8 status=none
+    sync
+
+    umount /mnt
+    bcachefs fsck -n ${ktest_scratch_dev[0]} ${ktest_scratch_dev[1]}
+}
+
 
 # ---------------------------------------------------------------- splitbrain
 
