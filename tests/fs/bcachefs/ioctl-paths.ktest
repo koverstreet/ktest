@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+#
+# Ioctls that name a file by path, looked up through the VFS: each lookup
+# ends on the mount of the file the ioctl was called on, or is EXDEV. The
+# walk there may cross mounts.
+#
+# test_subvol_ioctl_absolute_paths: snapper's calls (#1303) - a snapshot's
+#   source as an absolute path, the ioctl and dirfd a directory fd; a
+#   source through a bind mount of the same filesystem is EXDEV.
+# test_reinherit_attrs: set-file-option on a directory reinherits into
+#   what's below it, each entry by name in its parent; a mount below is
+#   skipped, not an error, and the directory it covers is left alone.
+
+# shellcheck source=tests/fs/bcachefs/bcachefs-test-libs.sh
+. "$(dirname "$(readlink -e "${BASH_SOURCE[0]}")")/bcachefs-test-libs.sh"
+
+config-scratch-devs 1G
+
+test_subvol_ioctl_absolute_paths()
+{
+    run_quiet "" bcachefs format -f ${ktest_scratch_dev[0]}
+    mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
+
+    bcachefs subvolume create /mnt/sub
+    echo foo > /mnt/sub/f
+    mkdir /mnt/snaps /mnt2
+    mount --bind /mnt /mnt2
+
+    python3 - <<'EOF'
+import ctypes, errno, fcntl, os, struct, sys
+
+# struct bch_ioctl_subvolume: flags, dirfd, mode, pad[3], dst_ptr, src_ptr
+ARG = struct.Struct('<IIH6xQQ')
+CREATE, DESTROY = [(1 << 30) | (ARG.size << 16) | (0xbc << 8) | nr for nr in (16, 17)]
+SNAPSHOT_CREATE, AT_FDCWD = 1, -100
+
+def call(req, fd, dirfd, flags, dst, src=None):
+    d = ctypes.create_string_buffer(dst.encode())
+    s = ctypes.create_string_buffer(src.encode()) if src else None
+    arg = ARG.pack(flags, dirfd & 0xffffffff, 0o777, ctypes.addressof(d), ctypes.addressof(s) if s else 0)
+    try:
+        fcntl.ioctl(fd, req, arg)
+        return 0
+    except OSError as e:
+        return e.errno
+
+def name(e):
+    return errno.errorcode[e] if e else "success"
+
+fail = []
+def expect(what, got, want):
+    print(f"{what}: {name(got)}")
+    if got != want:
+        fail.append(f"{what}: expected {name(want)}, got {name(got)}")
+
+fd = os.open("/mnt/snaps", os.O_RDONLY | os.O_DIRECTORY)
+
+expect("snapshot, absolute source", call(CREATE, fd, fd, SNAPSHOT_CREATE, "snap", "/mnt/sub"), 0)
+if os.path.exists("/mnt/snaps/snap/f") and open("/mnt/snaps/snap/f").read() != "foo\n":
+    fail.append("snapshot's f isn't the source's")
+expect("snapshot, source through a bind mount", call(CREATE, fd, fd, SNAPSHOT_CREATE, "snap2", "/mnt2/sub"), errno.EXDEV)
+expect("destroy, absolute path", call(DESTROY, fd, AT_FDCWD, 0, "/mnt/snaps/snap"), 0)
+
+for f in fail:
+    print(f"ERROR: {f}")
+sys.exit(1 if fail else 0)
+EOF
+
+    umount /mnt2
+    umount /mnt
+    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+}
+
+test_reinherit_attrs()
+{
+    run_quiet "" bcachefs format -f ${ktest_scratch_dev[0]}
+    mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
+
+    mkdir -p /mnt/d/sub /mnt/d/m
+    echo foo > /mnt/d/f
+    echo foo > /mnt/d/sub/g
+    mount -t tmpfs none /mnt/d/m
+
+    bcachefs set-file-option --compression=lz4 /mnt/d
+
+    local f got ret=0
+    for f in /mnt/d/f /mnt/d/sub /mnt/d/sub/g; do
+	got=$(getfattr --only-values -n bcachefs_effective.compression $f)
+	echo "$f: $got"
+	if [[ $got != lz4 ]]; then
+	    echo "ERROR: $f: compression $got, not lz4 from /mnt/d"
+	    ret=1
+	fi
+    done
+
+    umount /mnt/d/m
+    got=$(getfattr --only-values -n bcachefs_effective.compression /mnt/d/m 2>/dev/null || true)
+    echo "/mnt/d/m, the directory the mount covered: ${got:-unset}"
+    if [[ $got == lz4 ]]; then
+	echo "ERROR: /mnt/d/m was reinherited through the mount covering it"
+	ret=1
+    fi
+
+    umount /mnt
+    bcachefs_test_end_checks ${ktest_scratch_dev[0]}
+    return $ret
+}
+
+main "$@"
