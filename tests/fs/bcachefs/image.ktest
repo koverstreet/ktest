@@ -307,6 +307,62 @@ test_migrate_out_of_space()
     umount /mnt
 }
 
+# tools#1324: on a device whose size isn't a multiple of the bucket size, the
+# old filesystem's data in the partial bucket at the end - which bcachefs
+# doesn't have - has to be copied, not linked; and a file's space preallocated
+# past its end (fallocate --keep-size) has nothing of the file in it.
+test_migrate_unaligned_dev()
+{
+    set_watchdog 300
+
+    # 600M and 12K: the last 12K is past the last bucket, of any size, and in
+    # an ext4 block group big enough to be kept
+    local sectors=$(( (600 << 11) + 24 )) dev=/dev/mapper/unaligned
+    ktest_defer 'dmsetup remove --retry unaligned > /dev/null 2>&1'
+    ktest_defer 'umount /mnt /mnt2 2> /dev/null'
+    dmsetup create unaligned --table "0 $sectors linear ${ktest_scratch_dev[0]} 0"
+
+    # nodelalloc: delayed allocation keeps blocks back as the fs fills
+    run_quiet "" mkfs.ext4 -F -b 4096 $dev
+    mount -t ext4 -o nodelalloc $dev /mnt
+    local i=0
+    while head -c 1M /dev/urandom > /mnt/f$i 2> /dev/null; do i=$((i + 1)); done
+    sync
+    df /mnt
+
+    # the file holding the device's last block: kept, the rest freed for
+    # migrate's reservation
+    local ino keep
+    ino=$(debugfs -R "icheck $(( sectors / 8 - 1 ))" $dev 2> /dev/null | awk 'NR == 2 {print $2}')
+    keep=$(debugfs -R "ncheck $ino" $dev 2> /dev/null | awk 'NR == 2 {print $2}')
+    if [[ -z $keep ]]; then
+	echo "ERROR: no file has the device's last block"
+	return 1
+    fi
+    keep=$(basename $keep)
+    echo "$keep has the device's last block"
+    for f in /mnt/f*; do
+	[[ $f = /mnt/$keep ]] || rm $f
+    done
+
+    head -c 4096 /dev/urandom > /mnt/prealloc
+    fallocate -n -o 4096 -l 1M /mnt/prealloc
+    touch /mnt/prealloc-empty
+    fallocate -n -l 1M /mnt/prealloc-empty
+
+    bcachefs migrate -F -f /mnt > /root/migratelog
+    cat /root/migratelog
+    local offset=$(grep -oE 'sb=[[:digit:]]+' /root/migratelog | head -n1 | sed -e 's/sb=//')
+
+    mkdir -p /mnt2
+    mount -t bcachefs -o noexcl,nochanges,ro,sb=$offset $dev /mnt2
+    cmp /mnt/$keep /mnt2/$keep
+    cmp /mnt/prealloc /mnt2/prealloc
+    cmp /mnt/prealloc-empty /mnt2/prealloc-empty
+    umount /mnt2
+    umount /mnt
+}
+
 #require-kernel-config BTRFS_FS
 # requires FIEMAP improvements
 d_test_migrate_from_btrfs()
