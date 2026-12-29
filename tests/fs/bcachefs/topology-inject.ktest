@@ -398,6 +398,96 @@ test_gap_filled_from_scan()
     check_data
 }
 
+# How many times a read fails before failing_after() has them work again: more
+# than any repair needs, and one that never ends gets to it in seconds.
+MAX_FAILED_READS=1000
+
+fail_attr()
+{
+    echo /sys/kernel/debug/fail_make_request/$1
+}
+
+# The rest of the test is on a dm device over the scratch one, on which reading
+# the 8 sectors at $1 works $2 times, then fails MAX_FAILED_READS times, then
+# works again - so that a repair that never ends does, and the test can say so.
+failing_after()
+{
+    local bad=$1 raw=$(dev)
+    local size=$(blockdev --getsz $raw)
+
+    mountpoint -q /sys/kernel/debug || mount -t debugfs none /sys/kernel/debug
+
+    # last first
+    ktest_defer 'dmsetup remove --retry badsectors > /dev/null 2>&1'
+    ktest_defer 'dmsetup remove --retry badleaf > /dev/null 2>&1'
+    ktest_defer 'echo 0 > $(fail_attr probability)'
+    ktest_defer 'umount /mnt 2> /dev/null'
+
+    # those sectors on a device of their own, as it's by device that IO fails
+    dmsetup create badsectors --table "0 8 linear $raw $bad"
+    dmsetup create badleaf <<-ZZ
+	0 $bad linear $raw 0
+	$bad 8 linear /dev/mapper/badsectors 0
+	$(( bad + 8 )) $(( size - bad - 8 )) linear $raw $(( bad + 8 ))
+	ZZ
+    # udev reads new devices: not to be counted
+    udevadm settle || true
+
+    echo 0 > $(fail_attr verbose)
+    echo 1 > $(fail_attr interval)
+    echo $MAX_FAILED_READS > $(fail_attr times)
+    # bytes until it starts: it fails a read of no less than what's left
+    echo $(( $2 * 4096 + 1 )) > $(fail_attr space)
+    echo 100 > $(fail_attr probability)
+    echo 1 > /sys/block/$(basename $(readlink -f /dev/mapper/badsectors))/make-it-fail
+
+    ktest_scratch_dev[0]=/dev/mapper/badleaf
+    echo "sectors $bad-$(( bad + 7 )) of $raw can be read $2 more time(s)"
+}
+
+# tools#1318: a leaf the scan reads, and then it can't be read, as on a drive
+# that's going bad. The gap was filled with it, it was dropped for the read
+# error, and that left the same gap to fill with it again, forever.
+#
+# The leaf's pointer is gone, so it's the scan that reads it first.
+test_scanned_leaf_goes_bad()
+{
+    set_watchdog 120
+    new_fs 1 600
+    local i sector failed rc=0
+    i=$(data_leaf)
+    lost_leaf $i
+    sector=$(child_sector extents 1 $(ptr $i))
+    delete_ptrs 1 $(ptr $i)
+    # past its first block, which the scan reads by itself first
+    failing_after $(( sector + 8 )) 1
+
+    ktest_expect_sb_errors="data_lost_btree_node_read_error|btree_node_read_error|blk_sts_ioerr|btree_node_topology_gap_between_nodes|btree_node_topology_bad_min_key|stale_dirty_ptr|$NODE_DROP_ERRORS"
+    bcachefs fsck -y $(dev) || rc=$?
+    failed=$(( MAX_FAILED_READS - $(cat $(fail_attr times)) ))
+    echo "fsck -y exited $rc, after $failed failed reads of the leaf" \
+	 "(recorded: $(recorded_errors | xargs))"
+
+    if (( failed == 0 )); then
+	echo "TEST FAILED: the repair didn't read the leaf after the scan did"
+	exit 1
+    fi
+    if (( failed >= MAX_FAILED_READS )); then
+	echo "TEST FAILED: the repair never gives up on the leaf"
+	exit 1
+    fi
+
+    if ! check_bcachefs_errors $(dev); then
+	echo "TEST FAILED: errors the test didn't declare"
+	exit 1
+    fi
+    if ! bcachefs fsck -n $(dev); then
+	echo "TEST FAILED: errors remain after fsck -y"
+	exit 1
+    fi
+    check_data
+}
+
 # The last leaf's pointer gone: the leaf before it ends short of the root's
 # end, and the scan fills the rest in.
 test_last_child_short()
