@@ -512,6 +512,31 @@ test_has_data_includes_user_data()
     fi
 }
 
+# A snapshot of an unlinked file that's still open leaves its deleted_inodes
+# entry in the interior snapshot node after close and a clean unmount. A
+# read-only mount must still work (bcachefs-tools#1335).
+test_ro_mount_after_snapshot_of_open_unlinked_file()
+{
+    set_watchdog 60
+
+    run_quiet "" bcachefs format -f ${ktest_scratch_dev[0]}
+    mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
+
+    exec 9>/mnt/file
+    echo data >&9
+    sync
+    rm /mnt/file
+    bcachefs subvolume snapshot /mnt /mnt/snap
+    exec 9>&-
+    sync
+    umount /mnt
+
+    mount -t bcachefs -o ro,nochanges ${ktest_scratch_dev[0]} /mnt
+    umount /mnt
+    mount -t bcachefs -o ro ${ktest_scratch_dev[0]} /mnt
+    umount /mnt
+}
+
 # The status channel carries what a person has to act on, and nothing else.
 #
 # Setting c->stdio sends every bch_info()/bch_err() the filesystem emits down
