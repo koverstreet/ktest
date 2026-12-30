@@ -4015,13 +4015,20 @@ test_scrub_corrupt_ec_two_data_blocks()
     echo "$osector" | bcachefs_corrupt_sectors ${ktest_scratch_dev[$odev]} > /dev/null
 
     mount -t bcachefs "$(join_by : "${ktest_scratch_dev[@]}")" /mnt
-    local rc=0
-    bcachefs scrub ${ktest_scratch_dev[$tdev]} || rc=$?
+    local rc=0 out
+    out=$(bcachefs scrub ${ktest_scratch_dev[$tdev]}) || rc=$?
+    echo "$out"
     echo "scrub exit code: $rc"
     umount /mnt
 
     if (((rc & SCRUB_CORRECTED) != 0 || (rc & SCRUB_LOST) == 0)); then
 	echo "ERROR: blocks the stripe can't be reconstructed from weren't counted lost"
+	return 1
+    fi
+    # tools#1336: one outcome for the bad block - the stripe's, not its
+    # extents' as well
+    if (($(grep -cE ': [a-z_]+ - ' <<< "$out") != 1)); then
+	echo "ERROR: the bad block was counted more than once"
 	return 1
     fi
 }
@@ -4129,6 +4136,11 @@ test_scrub_corrupt_ec_data_degraded()
 	echo "ERROR: a block that can't be reconstructed with a drive missing wasn't counted uncorrected"
 	return 1
     fi
+    # tools#1336: and not lost - it's repaired once the drive's back
+    if (((rc & SCRUB_LOST) != 0)); then
+	echo "ERROR: a block that can be reconstructed once the drive's back was counted lost"
+	return 1
+    fi
 
     scrub_clean_with_every_dev ${ktest_scratch_dev[$tdev]}
 }
@@ -4210,6 +4222,11 @@ test_scrub_corrupt_ec_data_read_errors()
 
     if (((rc & SCRUB_CORRECTED) != 0 || (rc & SCRUB_UNAVAILABLE) == 0)); then
 	echo "ERROR: a block that can't be reconstructed for another's IO errors wasn't counted uncorrected"
+	return 1
+    fi
+    # tools#1336: and not lost - it's repaired once the errors stop
+    if (((rc & SCRUB_LOST) != 0)); then
+	echo "ERROR: a block that can be reconstructed once the errors stop was counted lost"
 	return 1
     fi
 
