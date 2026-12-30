@@ -183,6 +183,31 @@ test_build_encrypted()
     bcachefs fsck -ny ${ktest_scratch_dev[0]}
 }
 
+# --source with a passphrase: format skipped initializing a passphrase-protected
+# filesystem, the copy with it, and said nothing - an empty filesystem, exit 0
+# (bcachefs-tools#1337).
+test_build_encrypted_passphrase()
+{
+    local src=/root/encrypted-src
+
+    rm -rf $src
+    mkdir -p $src
+    for i in 1 2 3; do
+	head -c 1M /dev/urandom > $src/file-$i
+    done
+    echo "a test passphrase" > /run/passphrase
+
+    bcachefs format -f --encrypted --passphrase_file=/run/passphrase \
+	--source=$src ${ktest_scratch_dev[0]}
+
+    bcachefs unlock -k session --file=/run/passphrase ${ktest_scratch_dev[0]}
+    mount -t bcachefs -o ro ${ktest_scratch_dev[0]} /mnt
+    verify_trees_equal $src /mnt
+    umount /mnt
+
+    bcachefs fsck -ny ${ktest_scratch_dev[0]}
+}
+
 # Data compressed in userspace, read by the kernel, with each codec. Userspace's
 # lz4 and zlib allocate their own memory, so their workspace pools are zero
 # sized - and a pool of zero-sized elements counted as never made: the first
