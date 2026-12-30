@@ -392,9 +392,10 @@ test_degraded_question_answered_read_only()
 format_user_data_only_dev2()
 {
     run_quiet "" bcachefs format -f --replicas=1	\
+	--foreground_target=userdata		\
 	${ktest_scratch_dev[0]}			\
 	${ktest_scratch_dev[1]}			\
-	--data_allowed=user ${ktest_scratch_dev[2]}
+	--label=userdata --data_allowed=user ${ktest_scratch_dev[2]}
 
     fs_uuid=$(bcachefs show-super ${ktest_scratch_dev[0]} |
 	      awk '$1 == "External" { print $3 }')
@@ -481,6 +482,34 @@ test_degraded_question_asked_again_for_user_data()
     fi
 
     scratch_dev_plug 2
+}
+
+# "Has data" came from the superblock's replicas entries, which since
+# no_sb_user_data_replicas have no user data: a device holding only user data
+# had "(none)" (bcachefs-tools#874). It's a member field now, from accounting:
+# live in sysfs, and in the superblock once it's written.
+test_has_data_includes_user_data()
+{
+    set_watchdog 120
+
+    format_user_data_only_dev2
+
+    local uuid=$(bcachefs show-super ${ktest_scratch_dev[0]} |
+		 awk '$1 == "External" { print $3 }')
+    local sysfs=$(cat /sys/fs/bcachefs/$uuid/dev-2/has_data)
+    echo "sysfs dev-2/has_data: $sysfs"
+    umount /mnt
+
+    # device 0's superblock: the write that marks it clean is a replicas
+    # write, which can skip a device with no metadata - device 2
+    local sb=$(bcachefs show-super -l ${ktest_scratch_dev[0]} |
+	       awk -v dev=2 '/^Device [0-9]+:/ { d = $2 + 0 } $1 == "Has" && d == dev { $1 = $2 = ""; print }')
+    echo "show-super device 2 has data: $sb"
+
+    if [[ $sysfs != *user* || $sb != *user* ]]; then
+	echo "device 2 holds user data, and isn't said to"
+	exit 1
+    fi
 }
 
 # The status channel carries what a person has to act on, and nothing else.
