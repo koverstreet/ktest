@@ -531,10 +531,17 @@ test_ro_mount_after_snapshot_of_open_unlinked_file()
     sync
     umount /mnt
 
+    dmesg -C
     mount -t bcachefs -o ro,nochanges ${ktest_scratch_dev[0]} /mnt
+    if dmesg | grep -q 'have deleted inode'; then
+	echo "closing the file didn't delete the snapshot's version of it"
+	exit 1
+    fi
     umount /mnt
     mount -t bcachefs -o ro ${ktest_scratch_dev[0]} /mnt
     umount /mnt
+
+    bcachefs fsck -n ${ktest_scratch_dev[0]}
 }
 
 # The status channel carries what a person has to act on, and nothing else.
