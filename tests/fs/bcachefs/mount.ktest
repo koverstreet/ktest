@@ -384,6 +384,105 @@ test_degraded_question_answered_read_only()
     scratch_dev_plug 2
 }
 
+# Device 2 holds user data only, the only copy of some of it (replicas=1), and
+# is then unplugged. Since no_sb_user_data_replicas the superblock knows
+# nothing about user data, so may_start() can't see what's lost: the
+# accounting read does, and its refusal has to reach the question as data
+# lost, like may_start()'s (tools#874).
+format_user_data_only_dev2()
+{
+    run_quiet "" bcachefs format -f --replicas=1	\
+	${ktest_scratch_dev[0]}			\
+	${ktest_scratch_dev[1]}			\
+	--data_allowed=user ${ktest_scratch_dev[2]}
+
+    fs_uuid=$(bcachefs show-super ${ktest_scratch_dev[0]} |
+	      awk '$1 == "External" { print $3 }')
+
+    # reconcile off, so an evacuating device keeps its data
+    mount -t bcachefs -o noreconcile_enabled \
+	$(join_by : "${ktest_scratch_dev[@]}") /mnt
+    local i
+    for i in $(seq 0 63); do head -c 1M /dev/urandom > /mnt/f$i; done
+    sync
+
+    if ! bcachefs fs usage -f devices /mnt | sed -n '/(device 2)/,/^$/p' |
+	 awk '$1 == "user:" && $2 != 0 { found = 1 } END { exit !found }'; then
+	echo "no user data landed on device 2, so nothing here is lost:"
+	bcachefs fs usage /mnt
+	exit 1
+    fi
+}
+
+ask_mount_wait_for()
+{
+    local i
+    for i in $(seq 120); do
+	grep -q "$1" "$ASK_OUT" 2> /dev/null && return 0
+	sleep 1
+    done
+
+    echo "no \"$1\" on the terminal after 120s:"
+    cat "$ASK_OUT"
+    kill $ask_mount_pid 2> /dev/null
+    exit 1
+}
+
+# An evacuating device with no metadata on it may be missing as far as
+# may_start() is concerned, so the refusal comes from the accounting read -
+# and was insufficient_devices_to_start, which isn't asked about.
+test_degraded_question_user_data_on_evacuating_dev()
+{
+    set_watchdog 240
+
+    format_user_data_only_dev2
+    bcachefs device set-state -f evacuating ${ktest_scratch_dev[2]}
+    umount /mnt
+    scratch_dev_unplug 2
+
+    ask_mount_start -o missing_dev_timeout=1 UUID=$fs_uuid
+    ask_mount_wait_for "Some of your data has no other copy"
+    echo n >&9
+
+    if ask_mount_finish; then
+	echo "mounted after being told not to:"
+	cat "$ASK_OUT"
+	umount /mnt
+	exit 1
+    fi
+
+    scratch_dev_plug 2
+}
+
+# A missing rw device is refused by may_start(), which sees only metadata and
+# asks whether to mount with it intact. The retry with degraded=yes is then
+# refused at the accounting read, for the user data: that's worse, and has to
+# be asked too, not taken as a failed mount.
+test_degraded_question_asked_again_for_user_data()
+{
+    set_watchdog 240
+
+    format_user_data_only_dev2
+    umount /mnt
+    scratch_dev_unplug 2
+
+    ask_mount_start -o missing_dev_timeout=1 UUID=$fs_uuid
+    ask_mount_wait_for_question
+    echo y >&9
+
+    ask_mount_wait_for "Some of your data has no other copy"
+    echo n >&9
+
+    if ask_mount_finish; then
+	echo "mounted after being told not to:"
+	cat "$ASK_OUT"
+	umount /mnt
+	exit 1
+    fi
+
+    scratch_dev_plug 2
+}
+
 # The status channel carries what a person has to act on, and nothing else.
 #
 # Setting c->stdio sends every bch_info()/bch_err() the filesystem emits down
