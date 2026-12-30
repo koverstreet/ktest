@@ -195,8 +195,10 @@ do_scrub_poisoned_moved()
 
     # Compressible, so the zstd variant has something to choke on
     echo 4 > /sys/module/bcachefs/parameters/write_corrupt_ratio
+    local s
     for i in $(seq 1 200); do
-	yes "file $i line" | head -c 32k > /mnt/f$i
+	s=$(printf "file $i line\n%.0s" $(seq 3300))
+	printf "%s" "${s:0:32768}" > /mnt/f$i
     done
     sync
     echo 0 > /sys/module/bcachefs/parameters/write_corrupt_ratio
