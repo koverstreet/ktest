@@ -321,7 +321,9 @@ bcachefs_mem_in_use()
     # allow[]: module lifetime growth at a call site others share, so it's
     # allowed by size, not by name. The global task list, TASKS: the first
     # task of no filesystem's - a ThreadWithFile's daemon - makes its first
-    # leaf of slots, and its IDA's first node.
+    # leaf of slots, and its IDA's first node. A CPU that's run one keeps up to
+    # 31 free slots, so there's a leaf of 64 for every two CPUs; past the first,
+    # an interior node over them, and the IDA's second level - 65 words.
     local base=/tmp/bcachefs-allocinfo-baseline
     [[ -e $base ]] || base=/dev/null
 
@@ -329,11 +331,12 @@ bcachefs_mem_in_use()
 	grep -v "MaybeUninit<&util::place::Placed<locking::six::SixLockWaiter"|
 	grep -v "func:\[util::rcu_pending::Seq\]"|
 	grep -v "func:readpage_bio_extend"|
-	awk -v base="$base" '
+	awk -v base="$base" -v cpus="$(nproc)" '
 	     function site(l) { sub(/^ *[0-9]+ +[0-9]+ +/, "", l); sub(/ +$/, "", l); return l }
 	     BEGIN {
-		 allow["rust:0 [bcachefs] func:data_structures::genradix::Leaf<data_structures::fast_list::Item<util::task::Header>>"] = 512
-		 allow["rust:0 [bcachefs] func:[usize]"] = 8
+		 allow["rust:0 [bcachefs] func:data_structures::genradix::Leaf<data_structures::fast_list::Item<util::task::Header>>"] = 512 * (1 + int((cpus + 1) / 2))
+		 allow["rust:0 [bcachefs] func:data_structures::genradix::Interior<data_structures::fast_list::Item<util::task::Header>>"] = 512
+		 allow["rust:0 [bcachefs] func:[usize]"] = 1024
 	     }
 	     FILENAME == base { was[site($0)] = $1; next }
 	     $1 > was[site($0)] + allow[site($0)] { print; found = 1 }
