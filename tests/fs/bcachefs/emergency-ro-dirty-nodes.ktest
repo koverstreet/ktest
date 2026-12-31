@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+#
+# Going emergency read-only with most of the btree cache dirty, on a small
+# machine: has to finish, and be unmountable.
+#
+# With the journal halted no btree node can be written again, so whatever waits
+# for nodes to be written has to notice, and whatever's still dirtying or
+# reading them has to stop. Two ways it didn't:
+#   - a write buffer flush, and commits throttled on dirty nodes, waited for
+#     writes that weren't coming
+#   - a write buffer flush went on through all its keys, each leaf it was done
+#     with unwritten and unfreeable, until there was no memory for the next
+#
+# It takes a big write buffer flush at the halt, of leaves that aren't in the
+# cache. So each round's a new filesystem, filled and then overwritten at
+# random, which goes read-only in the first big flush there is.
+#
+# Fails if anything is OOM killed, or it isn't unmounted in two minutes - or by
+# timing out, as there may be no memory left to notice with.
+# Takes about 6 minutes once the kernel and module are built. The disk images,
+# in the VM's temporary directory (-T), grow to about 10G.
+#
+# The VM has 2G, too little to build the module in: if it isn't cached yet,
+# run this once with ktest_oom_mem=8G first. The result of that run doesn't
+# matter.
+
+. "$(dirname "$(readlink -e "${BASH_SOURCE[0]}")")/bcachefs-test-libs.sh"
+
+config-mem "${ktest_oom_mem:-2G}"
+config-timeout 1200
+
+# Three for cached copies, then six for everything else. File data isn't
+# written, no_data_io, so they're sparse but for the metadata.
+for i in 1 2 3; do
+    config-scratch-devs 6G
+done
+for i in 1 2 3 4 5 6; do
+    config-scratch-devs 14G
+done
+
+oom_kills()
+{
+    awk '/^oom_kill / {print $2}' /proc/vmstat
+}
+
+watch_cache()
+{
+    trap - ERR
+    set +e
+    echo -1000 > /proc/$BASHPID/oom_score_adj
+    while :; do
+	echo "t=$SECONDS $(awk '/^(live|dirty|in flight):/ {
+		n = $NF; gsub(/[()]/, "", n); sub(/:.*/, ""); gsub(/ /, "_"); printf "%s=%s ", $0, n }' \
+	    /sys/fs/bcachefs/*-*/internal/btree_cache 2>/dev/null)" \
+	    "avail=$(awk '/MemAvailable/ {print int($2 / 1024)}' /proc/meminfo)M oom_kills=$(oom_kills)"
+	sleep 1
+    done
+}
+
+run_fio()
+{
+    # fio's what should be killed, not us
+    (echo 500 > /proc/$BASHPID/oom_score_adj
+     exec fio --name=$1 --filename=/mnt/f --direct=1 --ioengine=libaio --iodepth=64 --bs=4k \
+	 --minimal "${@:2}") > /dev/null
+}
+
+bcachefs_stacks()
+{
+    local p s
+    for p in /proc/[0-9]*; do
+	s=$(cat $p/stack 2>/dev/null) || true
+	if [[ $s = *bcachefs* ]]; then
+	    echo "$(cat $p/comm 2>/dev/null): $(sed 's/^\[<0>\] //; s/+0x.*//' <<< "$s" | tr '\n' '<')"
+	fi
+    done
+}
+
+# What the backpointers write buffer flush that's running still has to do
+flushing_keys()
+{
+    awk '/^backpointers/ {b = 1} b && /flushing keys/ {print int($NF); exit}' \
+	/sys/fs/bcachefs/*-*/internal/btree_write_buffer
+}
+
+# @1 pid, @2 what it's doing
+finishes()
+{
+    local i
+    for i in $(seq 120); do
+	kill -0 $1 2>/dev/null || return 0
+	sleep 1
+    done
+    bcachefs_stacks
+    cat /sys/fs/bcachefs/*-*/internal/btree_cache || true
+    echo "ERROR: $2 hasn't finished 2 minutes after going read-only"
+    return 1
+}
+
+test_emergency_ro_dirty_nodes()
+{
+    # out of memory for good, nothing in here gets to run
+    set_watchdog 720
+    echo -1000 > /proc/$BASHPID/oom_score_adj
+
+    local cache=("${ktest_scratch_dev[@]:0:3}") meta=("${ktest_scratch_dev[@]:3:6}")
+    watch_cache &
+    local watch=$! before=$(oom_kills) round s fio umount keys big=0
+
+    for round in 1 2 3 4 5; do
+	run_quiet "" bcachefs format -f --btree_node_size=256k --bucket_size=512k	\
+	    --data_checksum=none --metadata_replicas=2 --data_replicas=2	\
+	    --metadata_target=ssd --foreground_target=cache			\
+	    --promote_target=cache --background_target=hdd			\
+	    --label=ssd ${meta[0]} --label=hdd ${meta[@]:1}			\
+	    --data_allowed=user --durability=0 --label=cache ${cache[@]}
+	mount -t bcachefs							\
+	    -o no_data_io,gc_reserve_bytes=1M,copygc_enabled=0,reconcile_enabled=0 \
+	    $(IFS=:; echo "${meta[*]}:${cache[*]}") /mnt
+
+	# Every other block, then the rest: neighbours in the file aren't
+	# neighbours on disk, so extents don't merge
+	truncate -s 20G /mnt/f
+	run_fio even --rw=write:4k --offset=0  --size=100% --io_size=10G
+	run_fio odd  --rw=write:4k --offset=4k --size=100% --io_size=10G
+	sync
+
+	run_fio overwrite --rw=randwrite --norandommap --randrepeat=0 --numjobs=4	\
+	    --time_based --runtime=60 --size=20G &
+	fio=$!
+	sleep 3
+	keys=0 s=(0 0)
+	while kill -0 $fio 2>/dev/null; do
+	    keys=$(flushing_keys)
+	    s=($(awk '/^(live|dirty):/ {gsub(/[()]/, "", $NF); print $NF}' /sys/fs/bcachefs/*-*/internal/btree_cache))
+	    if (( keys > 600000 && s[1] * 100 > s[0] * 70 )); then
+		big=$((big + 1))
+		break
+	    fi
+	done
+	echo 1 > /sys/fs/bcachefs/*-*/internal/trigger_emergency_read_only
+	echo "round $round: read-only with ${s[1]} of ${s[0]} nodes dirty, flushing $keys u64s"
+
+	finishes $fio fio
+	wait $fio || true
+	umount /mnt &
+	umount=$!
+	finishes $umount umount
+	wait $umount
+
+	if (( $(oom_kills) > before )); then
+	    echo "ERROR: ran out of memory: $(($(oom_kills) - before)) processes killed"
+	    return 1
+	fi
+    done
+
+    kill $watch
+    wait $watch || true
+
+    if (( !big )); then
+	echo "ERROR: never had a big flush running"
+	return 1
+    fi
+}
+
+main "$@"
