@@ -47,17 +47,14 @@ inode_pos()
 
 # inject_damage_at <0:inum:snapshot> <error id>...
 #
-# v2 entries: v[0] packs the error id (bits 0-15), occurrence count
-# (16-47) and the low bits of last_error_time; v[1] the rest of last and
-# all of first. Inject count 1, both timestamps 0. Assign v[1] too: kvdb
-# sizes the value by the furthest assignment, and validate requires a
-# multiple of the entry size.
+# An entry is one 128 bit word: the error id, a count, and the times it first
+# and last happened. Inject count 1, both times 0.
 inject_damage_at()
 {
     local pos=$1; shift
     local cmd="set damage $pos damage" i=0 e
     for e in "$@"; do
-	cmd+=" entries[$i].v[0]=$(( e + (1 << 16) )) entries[$i].v[1]=0"
+	cmd+=" entries[$i].v.id=$e entries[$i].v.nr=1"
 	i=$((i + 1))
     done
     kvdb_rw -c "$cmd"
@@ -160,9 +157,10 @@ test_snapshot_ancestors()
     [[ $(damage_names /mnt/file) = "jset_seq_blacklisted" ]]
     [[ $(damage_names /mnt/snap/file) = "jset_seq_blacklisted" ]]
 
-    # one damaged inode, listed once
-    diff -u <(bcachefs damage ls -R /mnt) - <<-EOF
+    # one damaged inode, listed in each subvolume that sees it
+    diff -u <(bcachefs damage ls -R /mnt | sort) - <<-EOF
 	file: jset_seq_blacklisted
+	snap/file: jset_seq_blacklisted
 	EOF
 
     umount /mnt
@@ -369,14 +367,14 @@ test_unknown_error_id()
     umount /mnt
 
     inject_damage $inum 9999
-    kvdb -c "list damage" | grep "(unknown error 9999)" >/dev/null
+    kvdb -c "list damage" | grep "(unknown 9999)" >/dev/null
 
     # not an error: fsck passes clean and keeps the key
     bcachefs fsck -n ${ktest_scratch_dev[0]}
     [[ $(damage_key_count) = 1 ]]
 
     mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
-    [[ $(damage_names /mnt/file) = "(unknown error 9999)" ]]
+    [[ $(damage_names /mnt/file) = "(unknown 9999)" ]]
     umount /mnt
 
     bcachefs_test_end_checks ${ktest_scratch_dev[0]}
