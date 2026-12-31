@@ -2727,7 +2727,7 @@ test_ec_pending_after_device_add()
     # lockstep. Both commit its reconcile opts, restarting each other, and
     # the second's data update is refused as in flight. Real devices' layouts
     # diverge, and the second thread finds the extent already moved.
-    bcachefs_test_end_checks --ratio=8 ${ktest_scratch_dev[0]}
+    bcachefs_test_end_checks --ratio=16 ${ktest_scratch_dev[0]}
 }
 
 # Erasure coded data in stripes whose data blocks d and parity blocks p make

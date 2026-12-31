@@ -273,6 +273,9 @@ test_reconcile_pending_cookie_kept()
     fi
 
     umount /mnt
+
+    # both devices' threads mark the same extents pending, at the same time
+    bcachefs reset-counters --counters=trans_restart_upgrade ${devs[0]}
     bcachefs_test_end_checks ${devs[0]}
 }
 

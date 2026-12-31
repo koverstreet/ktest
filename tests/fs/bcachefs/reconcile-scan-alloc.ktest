@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+#
+# A scan for a changed option updates each extent it covers, but not which
+# buckets it's in: it shouldn't read their alloc keys, which on a big
+# filesystem is a btree node read for nearly each of them.
+
+# shellcheck source=tests/fs/bcachefs/bcachefs-test-libs.sh
+. "$(dirname "$(readlink -e "${BASH_SOURCE[0]}")")/bcachefs-test-libs.sh"
+
+config-mem 4G
+config-timeout 1200
+config-scratch-devs 4G
+config-scratch-devs 4G
+
+scan_fills()
+{
+    awk '/since mount/ { print $3 }' /sys/fs/bcachefs/*-*/counters/btree_key_cache_fill
+}
+
+# @1: the options to set
+scan_no_alloc_reads()
+{
+    local sysfs=$(echo /sys/fs/bcachefs/*-*) before fills extents i
+    extents=$(bcachefs list -b extents /mnt | grep -c 'type extent')
+
+    # the alloc keys not cached
+    for i in $(seq 20); do
+	echo 1000000 > "$sysfs/internal/trigger_btree_key_cache_shrink"
+    done
+    before=$(scan_fills)
+    # shellcheck disable=SC2086
+    bcachefs set-file-option $1 /mnt/dir
+    for i in $(seq 600); do
+	[[ $(cat "$sysfs/reconcile_scan_pending") == 0 ]] && break
+	sleep 0.1
+    done
+    fills=$(($(scan_fills) - before))
+    echo "set $1: $extents extents scanned in $((i / 10))s, $fills keys read into the key cache"
+
+    if [[ $(cat "$sysfs/reconcile_scan_pending") != 0 ]]; then
+	echo "ERROR: scan not done in 60s"
+	return 1
+    fi
+    if ((extents < 4000)); then
+	echo "ERROR: only $extents extents, too few to tell"
+	return 1
+    fi
+    if ((fills > extents / 10)); then
+	echo "ERROR: the scan read alloc keys it had nothing to change in"
+	return 1
+    fi
+}
+
+test_reconcile_scan_no_alloc_reads()
+{
+    local hold=/sys/module/bcachefs/parameters/reconcile_hold_work
+    set_watchdog 300
+    [[ -w $hold ]] || ktest_skip "$hold missing - a module from before the knob"
+
+    # small buckets, so that there are many alloc keys
+    run_quiet "" bcachefs format -f --bucket_size=128k --btree_node_size=64k \
+	--encoded_extent_max=64k "${ktest_scratch_dev[@]}"
+    mount -t bcachefs "$(join_by : "${ktest_scratch_dev[@]}")" /mnt
+    mkdir /mnt/dir
+    # extents that don't merge, all over the buckets
+    fio --name=w --directory=/mnt/dir --size=128M --numjobs=8 --bs=64k --rw=randwrite \
+	--direct=1 --ioengine=libaio --iodepth=8 --minimal > /dev/null
+    sync
+
+    # just the scans, not the work they find
+    trap "echo 0 > $hold" RETURN
+    echo 1 > $hold
+    scan_no_alloc_reads --data_replicas=2
+    scan_no_alloc_reads --data_replicas=1
+    echo 0 > $hold
+
+    bcachefs_umount_and_check "${ktest_scratch_dev[@]}"
+}
+
+main "$@"
