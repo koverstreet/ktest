@@ -637,19 +637,16 @@ test_status_fd_leaves_the_log_in_dmesg()
 # The channel's other direction: a question reaches the user, and the answer
 # reaches the filesystem.
 #
-# Deleting an inode key while its extents stay behind is what check_extents
-# calls key_in_missing_inode. The repair deletes the orphaned keys - it destroys
-# data - which is why that error is not FSCK_AUTOFIX and fix_errors=ask really
-# does stop and ask about it. Nearly every error cheap enough to produce on
-# purpose is autofix, and an autofix error under fix_errors=ask is repaired
-# without a word (init/error.c, FSCK_FIX_ask), so it has to be this kind.
+# A kernel fsck question through the status fd's relay: mount.bcachefs puts it
+# to stdin, and the mount completes only if the answer travels back - the
+# readline behind it has no timeout on the mount path, so an unanswered
+# question hangs until the watchdog fires.
 #
-# What's asserted is the y/n prompt itself, from bch2_fsck_ask_yn(). It is
-# written with bch2_print_str_user(), so mount.bcachefs's stderr is the one
-# place it can appear - with no channel it goes to dmesg instead. And the mount
-# only completes if the "y" travelled the other way: the readline behind that
-# prompt has no timeout on the mount path, so an unanswered question hangs
-# until the watchdog fires.
+# Deleting an inode key leaves its extents behind: key_in_missing_inode. It's
+# autofix, as most errors cheap to cause are, and errors=continue or fix_safe
+# repair autofix errors without asking, even under fix_errors=ask - errors=ro
+# leaves them to fix_errors, so this doesn't depend on which errors are
+# autofix this month.
 test_status_fd_carries_a_question()
 {
     set_watchdog 120
@@ -670,13 +667,14 @@ test_status_fd_carries_a_question()
 
     ktest_expect_sb_errors="key_in_missing_inode|inode_i_sectors_wrong"
 
-    if ! echo y | bcachefs mount -o fsck,fix_errors=ask UUID=$fs_uuid /mnt 2>"$err"; then
+    if ! printf 'y\ny\ny\ny\n' |
+	bcachefs mount -o fsck,fix_errors=ask,errors=ro UUID=$fs_uuid /mnt >"$err" 2>&1; then
 	echo "mount failed - if it timed out, the answer never reached the kernel:"
 	cat "$err"
 	exit 1
     fi
 
-    if ! grep -q "y,n, or Y,N for all errors of this type" "$err"; then
+    if ! grep -q "Y=all of this type" "$err"; then
 	echo "no question came out of mount.bcachefs; fsck asked nobody, or asked dmesg:"
 	cat "$err"
 	umount /mnt
