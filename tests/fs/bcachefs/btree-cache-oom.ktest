@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+#
+# Random overwrites run a small machine out of memory, most of it btree nodes.
+#
+# Each 4k overwrite dirties an extents leaf and, by way of the write buffer,
+# backpointers leaves, all at random. What limits dirty nodes is relative to
+# the size of the btree cache, not to memory, and it doesn't hold back write
+# buffer flushes. Once there are next to no clean nodes, there's nothing for
+# the shrinker to free or for a read to reuse, and reading in a node takes
+# more memory. In some runs nearly all of the dirty nodes haven't been written,
+# in others hundreds are in flight.
+#
+# Three metadata replicas and a cached copy of the data make for more btree to
+# read and write per overwrite. There's no journal replay, no missing devices,
+# and copygc and reconcile are off.
+#
+# Fails if anything is OOM killed; the VM may panic instead ("System is
+# deadlocked on memory"). It prints the btree cache's state every second.
+#
+# Takes 2 to 4 minutes once the kernel and module are built: a minute to fill,
+# then the OOM has come from 2 to 100 seconds into the overwrites. The disk
+# images, in the VM's temporary directory (-T), grow to about 11G.
+#
+# The VM has 2G, too little to build the module in: if it isn't cached yet,
+# run this once with ktest_oom_mem=8G first. The result of that run doesn't
+# matter.
+
+. "$(dirname "$(readlink -e "${BASH_SOURCE[0]}")")/bcachefs-test-libs.sh"
+
+config-mem "${ktest_oom_mem:-2G}"
+config-timeout 1200
+
+# Three for cached copies, then six for everything else. File data isn't
+# written, no_data_io, so they're sparse but for the metadata.
+for i in 1 2 3; do
+    config-scratch-devs 6G
+done
+for i in 1 2 3 4 5 6; do
+    config-scratch-devs 14G
+done
+
+oom_kills()
+{
+    awk '/^oom_kill / {print $2}' /proc/vmstat
+}
+
+watch_cache()
+{
+    trap - ERR
+    set +e
+    while :; do
+	echo "t=$SECONDS $(awk '/^(live|dirty|in flight):/ {
+		n = $NF; gsub(/[()]/, "", n); sub(/:.*/, ""); gsub(/ /, "_"); printf "%s=%s ", $0, n }' \
+	    /sys/fs/bcachefs/*/internal/btree_cache)" \
+	    "avail=$(awk '/MemAvailable/ {print int($2 / 1024)}' /proc/meminfo)M oom_kills=$(oom_kills)"
+	sleep 1
+    done
+}
+
+run_fio()
+{
+    # fio's what should be killed, not us
+    (echo 500 > /proc/$BASHPID/oom_score_adj
+     exec fio --name=$1 --filename=/mnt/f --direct=1 --ioengine=libaio --iodepth=64 --bs=4k \
+	 --minimal "${@:2}") > /dev/null
+}
+
+test_btree_cache_oom_overwrite()
+{
+    # the OOM killer can take the harness too, and leave the VM idle
+    set_watchdog 900
+    echo -1000 > /proc/$BASHPID/oom_score_adj
+
+    local cache=("${ktest_scratch_dev[@]:0:3}") meta=("${ktest_scratch_dev[@]:3:6}")
+
+    run_quiet "" bcachefs format -f --btree_node_size=256k --bucket_size=512k	\
+	--data_checksum=none --metadata_replicas=3 --data_replicas=2		\
+	--gc_reserve_bytes=1M							\
+	--metadata_target=ssd --foreground_target=cache				\
+	--promote_target=cache --background_target=hdd				\
+	--label=ssd ${meta[0]} --label=hdd ${meta[@]:1}				\
+	--data_allowed=user --durability=0 --label=cache ${cache[@]}
+
+    mount -t bcachefs -o no_data_io,copygc_enabled=0,reconcile_enabled=0	\
+	$(IFS=:; echo "${meta[*]}:${cache[*]}") /mnt
+
+    watch_cache &
+    local watch=$! ret=0 before=$(oom_kills)
+
+    # Every other block, then the rest: neighbours in the file aren't
+    # neighbours on disk, so extents don't merge
+    truncate -s 20G /mnt/f
+    run_fio even --rw=write:4k --offset=0  --size=100% --io_size=10G
+    run_fio odd  --rw=write:4k --offset=4k --size=100% --io_size=10G
+    echo "filled in ${SECONDS}s: overwriting"
+    run_fio overwrite --rw=randwrite --io_size=5G || ret=$?
+
+    kill $watch
+    wait $watch || true
+
+    local kills=$(($(oom_kills) - before))
+    echo "overwrites: fio $ret, $kills processes killed, ${SECONDS}s"
+    if (( ret || kills )); then
+	cat /sys/fs/bcachefs/*/internal/btree_cache
+	echo "ERROR: ran out of memory: fio $ret, $kills processes killed"
+	return 1
+    fi
+    umount /mnt
+}
+
+main "$@"
