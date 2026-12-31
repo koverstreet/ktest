@@ -1,0 +1,168 @@
+#!/usr/bin/env bash
+#
+# Invalidating a backlog of cached buckets runs a small machine out of memory,
+# most of it dirty btree nodes.
+#
+# Dropping a cached bucket is an update to each extent with a copy in it. The
+# invalidate workers commit those at a watermark that isn't throttled on dirty
+# nodes, one worker a device, so as long as there's a backlog nearly every
+# node is dirty, and memory lasts or it doesn't.
+#
+# The filesystem's clean, with nothing to replay: the backlog comes from a
+# larger gc reserve than it was filled with. The file's written in random
+# order, so a bucket's extents are all over the btree, and all but one of the
+# metadata devices are slow. One device is missing and evacuating, which
+# leaves reconcile with work, reading nodes beside the invalidates.
+#
+# Fails if anything is OOM killed; the VM may panic instead ("System is
+# deadlocked on memory"). It prints the btree cache's state every second.
+#
+# Takes 6 to 10 minutes once the kernel and module are built. The disk images,
+# in the VM's temporary directory (-T), grow to about 14G.
+#
+# The VM has 2G, too little to build the module in: if it isn't cached yet,
+# run this once with ktest_oom_mem=8G first. The result of that run doesn't
+# matter.
+
+. "$(dirname "$(readlink -e "${BASH_SOURCE[0]}")")/bcachefs-test-libs.sh"
+
+require-kernel-config DM_DELAY
+
+config-mem "${ktest_oom_mem:-2G}"
+config-timeout 1200
+
+# Eight for cached copies, then six for everything else. File data isn't
+# written, no_data_io, so they're sparse but for the metadata.
+for i in 1 2 3 4 5 6 7 8; do
+    config-scratch-devs 5500M
+done
+for i in 1 2 3 4 5 6; do
+    config-scratch-devs 28G
+done
+
+oom_kills()
+{
+    awk '/^oom_kill / {print $2}' /proc/vmstat
+}
+
+watch_cache()
+{
+    trap - ERR
+    set +e
+    echo -1000 > /proc/$BASHPID/oom_score_adj
+    while :; do
+	echo "t=$SECONDS $(awk '/^(live|dirty|in flight):/ {
+		n = $NF; gsub(/[()]/, "", n); sub(/:.*/, ""); gsub(/ /, "_"); printf "%s=%s ", $0, n }' \
+	    /sys/fs/bcachefs/*-*/internal/btree_cache 2>/dev/null)" \
+	    "avail=$(awk '/MemAvailable/ {print int($2 / 1024)}' /proc/meminfo)M oom_kills=$(oom_kills)"
+	sleep 1
+    done
+}
+
+run_fio()
+{
+    # fio's what should be killed, not us
+    (echo 500 > /proc/$BASHPID/oom_score_adj
+     exec fio --name=$1 --filename=/mnt/f --direct=1 --ioengine=libaio --iodepth=64 --bs=4k \
+	 --minimal "${@:2}") > /dev/null
+}
+
+# @1 create or reload, @2 ms per read and write
+set_delay()
+{
+    local i
+    for i in ${!disks[@]}; do
+	dmsetup $1 meta$i --table \
+	    "0 $(blockdev --getsz ${disks[$i]}) delay ${disks[$i]} 0 $((i ? $2 : 0)) ${disks[$i]} 0 $((i ? $2 : 0))"
+	if [[ $1 = reload ]]; then
+	    dmsetup suspend meta$i
+	    dmsetup resume meta$i
+	fi
+    done
+}
+
+buckets_to_invalidate()
+{
+    cat /sys/fs/bcachefs/*-*/dev-*/alloc_debug |
+	awk '/^buckets to invalidate/ {n += $NF} END {print n + 0}'
+}
+
+test_invalidate_oom()
+{
+    # the OOM killer can take the harness too, and leave the VM idle
+    set_watchdog 1000
+    echo -1000 > /proc/$BASHPID/oom_score_adj
+
+    local cache=("${ktest_scratch_dev[@]:0:8}") disks=("${ktest_scratch_dev[@]:8:6}") meta=() i
+    modprobe dm-delay
+    for i in ${!disks[@]}; do
+	meta+=(/dev/mapper/meta$i)
+    done
+    set_delay create 0
+
+    run_quiet "" bcachefs format -f --btree_node_size=256k --bucket_size=256k	\
+	--data_checksum=none --metadata_replicas=2 --data_replicas=2		\
+	--metadata_target=ssd --foreground_target=cache				\
+	--promote_target=cache --background_target=hdd				\
+	--label=ssd ${meta[0]} --label=hdd ${meta[@]:1}				\
+	--data_allowed=user --durability=0 --label=cache ${cache[@]}
+
+    # Filled with next to no reserve
+    mount -t bcachefs -o no_data_io,gc_reserve_bytes=1M,copygc_enabled=0,reconcile_enabled=0 \
+	$(IFS=:; echo "${meta[*]}:${cache[*]}") /mnt
+    truncate -s 40G /mnt/f
+    run_fio fill --rw=randwrite --size=100% --filesize=40G --iodepth=128
+    sync
+    echo "filled in ${SECONDS}s"
+    set_delay reload 40
+
+    for i in 6 7 8 9 10 11 12 13; do
+	echo 1 > /sys/fs/bcachefs/*-*/dev-$i/durability
+    done
+    for i in $(seq 90); do
+	(( $(buckets_to_invalidate) )) || break
+	echo 1 > /sys/fs/bcachefs/*-*/internal/trigger_invalidates
+	sleep 1
+    done
+    bcachefs device set-state evacuating ${meta[5]}
+    umount /mnt
+
+    # really gone, or mount finds it
+    local gone=$(basename $(readlink -f ${disks[5]}))
+    dmsetup remove --retry meta5
+    echo 1 > /sys/block/$gone/device/delete 2>/dev/null ||
+	echo 1 > $(readlink -f /sys/block/$gone/device)/../remove
+    udevadm settle
+    unset "disks[5]" "meta[5]"
+
+    watch_cache &
+    local watch=$! before=$(oom_kills) start=$SECONDS
+
+    mount -t bcachefs -o no_data_io,degraded=very,gc_reserve_percent=20 \
+	$(IFS=:; echo "${meta[*]}:${cache[*]}") /mnt
+    local due=$(buckets_to_invalidate)
+    echo "mounted: $due buckets to invalidate"
+    if (( due < 5000 )); then
+	echo "ERROR: not much of a backlog"
+	return 1
+    fi
+
+    while due=$(buckets_to_invalidate); (( due && $(oom_kills) == before && SECONDS - start < 500 )); do
+	sleep 2
+    done
+
+    kill $watch
+    wait $watch || true
+
+    local kills=$(($(oom_kills) - before))
+    echo "invalidated for $((SECONDS - start))s: $due buckets left, $kills processes killed"
+    if (( kills )); then
+	cat /sys/fs/bcachefs/*-*/internal/btree_cache
+	echo "ERROR: ran out of memory: $kills processes killed"
+	return 1
+    fi
+    set_delay reload 0
+    umount /mnt
+}
+
+main "$@"
