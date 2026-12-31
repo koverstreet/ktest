@@ -2077,6 +2077,60 @@ test_plymouth_shows_status()
     echo "or just look. The VM stays if you passed -I."
 }
 
+# Plymouth up with no password agent - an initramfs without systemd: the
+# passphrase is asked through plymouth, not on the terminal under the splash,
+# whose termios plymouthd locks and which it reads too. Keys went missing, a
+# wrong passphrase was asked for again with no way out, and the boot was stuck.
+# A stub plymouth answers wrongly, then rightly; the agent is hidden by a tmpfs
+# over /run/systemd, and script(1) makes stdin the terminal it is at boot.
+test_unlock_asks_through_plymouth()
+{
+    set_watchdog 60
+
+    echo "the right passphrase" > /run/pass
+    run_quiet "" bcachefs format -f --encrypted --passphrase_file=/run/pass ${ktest_scratch_dev[0]}
+
+    mkdir -p /run/stub
+    rm -f /run/ply-asked /run/ply-up
+    cat > /run/stub/plymouthd <<-'ZZ'
+	#!/usr/bin/python3
+	import socket, time
+	s = socket.socket(socket.AF_UNIX)
+	s.bind("\0/org/freedesktop/plymouthd")
+	s.listen()
+	open("/run/ply-up", "w").close()
+	time.sleep(600)
+	ZZ
+    cat > /run/stub/plymouth <<-'ZZ'
+	#!/bin/bash
+	case $1 in
+	ask-for-password)
+		echo "$@" >> /run/ply-asked
+		if (( $(wc -l < /run/ply-asked) == 1 )); then
+			echo "a wrong passphrase"
+		else
+			cat /run/pass
+		fi ;;
+	*)	exit 1 ;;
+	esac
+	ZZ
+    chmod +x /run/stub/plymouth /run/stub/plymouthd
+
+    unshare -mn bash -ec "mount -t tmpfs none /run/systemd
+	/run/stub/plymouthd & trap 'kill \$!' EXIT
+	while [[ ! -e /run/ply-up ]]; do sleep 0.1; done
+	PATH=/run/stub:\$PATH script -qec 'bcachefs unlock -k session ${ktest_scratch_dev[0]}' /dev/null"
+
+    cat /run/ply-asked
+    if (( $(wc -l < /run/ply-asked) != 2 )); then
+	echo "ERROR: plymouth wasn't asked twice - the wrong passphrase, then the right one"
+	exit 1
+    fi
+
+    mount -t bcachefs ${ktest_scratch_dev[0]} /mnt
+    umount /mnt
+}
+
 # ------------------------------------------------------------------ remote unlock
 
 PASSPHRASE=correct-horse-battery-staple
