@@ -4033,6 +4033,115 @@ test_scrub_corrupt_ec_two_data_blocks()
     fi
 }
 
+# How much of the file is gone, 256k at a time, left in $nr_lost. What reads has
+# to be right: lost data is an error, never other data.
+count_lost_chunks()
+{
+    local i bs=$((256 << 10))
+    local nr=$(($(stat -c %s /root/scrub-orig) / bs))
+    nr_lost=0
+    for ((i = 0; i < nr; i++)); do
+	if ! dd if=/mnt/testfile of=/tmp/chunk bs=$bs skip=$i count=1 iflag=fullblock status=none 2> /dev/null; then
+	    nr_lost=$((nr_lost + 1))
+	elif ! cmp -s -n $bs -i 0:$((i * bs)) /tmp/chunk /root/scrub-orig; then
+	    echo "ERROR: the file reads back wrong at $((i * 256))k"
+	    return 1
+	fi
+    done
+    echo "$nr_lost of the file's $nr 256k chunks can't be read"
+}
+
+# Two data blocks of the first stripe corrupted, which has one parity: more
+# than it can rebuild. Block 0's device is left in $bad_dev.
+setup_ec_corrupt_two()
+{
+    setup_ec_corrupt
+
+    local nr_data nr_red i dev sector
+    read -r nr_data nr_red <<< "$stripe_meta"
+    if ((nr_data < 3 || nr_red != 1)); then
+	echo "ERROR: expected 3 data blocks or more and one parity, stripe has $nr_data and $nr_red"
+	return 1
+    fi
+
+    for i in 1 0; do
+	read -r dev sector <<< "$(stripe_block $i)"
+	echo "corrupting stripe data block $i: dev $dev sector $sector"
+	echo "$sector" | bcachefs_corrupt_sectors ${ktest_scratch_dev[$dev]} > /dev/null
+    done
+    bad_dev=$dev
+}
+
+# Scrub $bad_dev: it has to say data's lost, and correct nothing.
+scrub_finds_lost()
+{
+    local rc=0
+    bcachefs scrub ${ktest_scratch_dev[$bad_dev]} || rc=$?
+    echo "scrub exit code, $1: $rc"
+    if (((rc & SCRUB_LOST) == 0)); then
+	echo "ERROR: scrub didn't report lost data, with more bad blocks than parity"
+	return 1
+    fi
+    if (((rc & SCRUB_CORRECTED) != 0)); then
+	echo "ERROR: scrub reported lost data as corrected"
+	return 1
+    fi
+}
+
+# Only what's in the two blocks may be gone, and the filesystem's otherwise fine.
+# Reconcile copies what's lost, marked as poisoned: it has to stay an error.
+check_only_two_blocks_lost()
+{
+    local nr_lost max=$((2 * BUCKET_SIZE_KB / 256))
+    timeout 120 bcachefs reconcile wait /mnt
+    count_lost_chunks
+    if ((nr_lost == 0 || nr_lost > max)); then
+	echo "ERROR: expected 1 to $max chunks lost, the two bad blocks' worth"
+	return 1
+    fi
+    bcachefs_umount_and_check "${ktest_scratch_dev[@]}"
+}
+
+# More blocks of a stripe bad than it has parity, with every drive there: data
+# is lost, and scrub has to say so, and leave the rest of the file readable.
+test_scrub_corrupt_ec_data_lost()
+{
+    ktest_expect_device_errors=1
+    ktest_expect_sb_errors="stripe_read_csum_err|stripe_reconstruct_failed|data_read_(io|csum)_err(_recovered)?"
+    set_watchdog 300
+
+    local bad_dev
+    setup_ec_corrupt_two
+
+    mount -t bcachefs "$(join_by : "${ktest_scratch_dev[@]}")" /mnt
+    scrub_finds_lost "every drive there"
+    check_only_two_blocks_lost
+}
+
+# scrub_corrupt_ec_data_lost, with a third data block's drive missing too: it's
+# lost all the same, as the drive coming back doesn't bring back enough blocks.
+# Not to be counted as only waiting for the drive.
+test_scrub_corrupt_ec_data_lost_degraded()
+{
+    ktest_expect_device_errors=1
+    ktest_expect_sb_errors="stripe_read_csum_err|stripe_reconstruct_failed|data_read_(io|csum)_err(_recovered)?"
+    set_watchdog 300
+
+    local bad_dev mdev ret=0
+    setup_ec_corrupt_two
+    read -r mdev _ <<< "$(stripe_block 2)"
+
+    echo "leaving out dev $mdev"
+    mount_without_dev "$mdev"
+    scrub_finds_lost "with a drive missing" || ret=1
+    umount /mnt
+    ((ret == 0)) || return 1
+
+    mount -t bcachefs "$(join_by : "${ktest_scratch_dev[@]}")" /mnt
+    scrub_finds_lost "every drive back"
+    check_only_two_blocks_lost
+}
+
 test_scrub_corrupt_ec_parity()
 {
     ktest_expect_device_errors=1
