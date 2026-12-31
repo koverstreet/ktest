@@ -4142,6 +4142,43 @@ test_scrub_corrupt_ec_data_lost_degraded()
     check_only_two_blocks_lost
 }
 
+# scrub_corrupt_ec_data_lost_degraded, but the third drive isn't missing: its
+# block gives IO errors, that then go away. The other two are lost all the same.
+test_scrub_corrupt_ec_data_lost_read_errors()
+{
+    ktest_expect_device_errors=1
+    ktest_expect_sb_errors="stripe_read_csum_err|stripe_reconstruct_failed|blk_sts_ioerr|data_read_(io|csum)_err(_recovered)?"
+    set_watchdog 300
+
+    local bad_dev edev esector ret=0
+    setup_ec_corrupt_two
+    read -r edev esector <<< "$(stripe_block 2)"
+    echo "IO errors from block 2, on dev $edev"
+
+    local raw=${ktest_scratch_dev[$edev]} end=$((esector + BUCKET_SIZE_SECTORS))
+    local devs=("${ktest_scratch_dev[@]}")
+    # last first: unmounted, then removed
+    ktest_defer 'dmsetup remove --retry eclosterr > /dev/null 2>&1'
+    ktest_defer 'umount /mnt 2> /dev/null'
+    dmsetup create eclosterr <<-ZZ
+	0 $esector linear $raw 0
+	$esector $BUCKET_SIZE_SECTORS error
+	$end $(($(blockdev --getsz $raw) - end)) linear $raw $end
+	ZZ
+    devs[$edev]=/dev/mapper/eclosterr
+
+    # -i: mount.bcachefs would find $raw, which is the same device
+    mount -i -t bcachefs "$(join_by : "${devs[@]}")" /mnt
+    scrub_finds_lost "with IO errors from another drive" || ret=1
+    umount /mnt
+    dmsetup remove --retry eclosterr
+    ((ret == 0)) || return 1
+
+    mount -t bcachefs "$(join_by : "${ktest_scratch_dev[@]}")" /mnt
+    scrub_finds_lost "the errors gone"
+    check_only_two_blocks_lost
+}
+
 test_scrub_corrupt_ec_parity()
 {
     ktest_expect_device_errors=1
