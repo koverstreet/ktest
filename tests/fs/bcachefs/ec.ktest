@@ -262,6 +262,13 @@ ec_background_writer_stop()
     kill -- -"$writer" 2>/dev/null || true
     wait "$writer" 2>/dev/null || true
 
+    # wait reaps only the group's leader: its dd exits on its own, and its fds
+    # are gone from procfs before its last fput drops the mount. A process is
+    # reaped after that, so the group being empty is the mount being free.
+    while kill -0 -- -"$writer" 2>/dev/null; do
+	sleep 0.1
+    done
+
     # Don't take the kill's word for it: anything still holding /mnt makes the
     # umount below fail for a reason that has nothing to do with GH #1212.
     while true; do
