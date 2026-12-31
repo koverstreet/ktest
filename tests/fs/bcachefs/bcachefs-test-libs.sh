@@ -209,8 +209,8 @@ build_bcachefs_tools() {
     fi
 
     if ! [[ -e /sys/fs/bcachefs ]]; then
-	if $ktest_interactive; then
-		# Dev loop: fast incremental in-place build — no dkms, no cache.
+	if $ktest_interactive || ${ktest_incremental:-false}; then
+		# Dev loop (-I or -B): fast incremental in-place build — no dkms, no cache.
 		# The build tree persists under /ktest-out across the fresh-every-
 		# run VM, so kbuild only recompiles what actually changed.
 		if ! make -j$jobs -C "$tools" dkms-reload-interactive; then

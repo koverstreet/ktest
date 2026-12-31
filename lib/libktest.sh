@@ -15,6 +15,9 @@ ktest_out="./ktest-out"	# dir for test output (logs, code coverage, etc.)
 ktest_priority=0	# hint for how long test should run
 ktest_interactive=false	# if set to true, timeout is ignored completely
                         #       sets with: -I
+ktest_incremental=false	# incremental module build, as -I's, but the run
+                        # ends as a non-interactive one does
+                        #       sets with: -B
 ktest_exit_on_success=0	# if true, exit on success, not failure or timeout
 ktest_failfast=false
 ktest_loop=false
@@ -38,7 +41,7 @@ ktest_no_vm=false
 
 # args:
 
-ktest_args="a:k:o:p:T:ISFLvxn:N:"
+ktest_args="a:k:o:p:T:IBSFLvxn:N:"
 parse_ktest_arg()
 {
     local arg=$1
@@ -67,6 +70,9 @@ parse_ktest_arg()
 	    ;;
 	I)
 	    ktest_interactive=true
+	    ;;
+	B)
+	    ktest_incremental=true
 	    ;;
 	S)
 	    ktest_exit_on_success=1
@@ -206,6 +212,7 @@ ktest_usage_run_opts()
 {
     echo "      -p <num>        hint for test duration (higher is longer, default is 0)"
     echo "      -I              interactive mode - don't shut down VM automatically"
+    echo "      -B              incremental module build, as -I's; the VM shuts down as usual"
     echo "      -S              exit on test success"
     echo "      -F              failfast - stop after first test failure"
     echo "      -L              run all tests in infinite loop until failure"
