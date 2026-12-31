@@ -180,7 +180,7 @@ test_ask_with_nobody_to_ask()
     format_3dev
     scratch_dev_unplug 2
 
-    assert_fails_with "no terminal to ask on"				\
+    assert_fails_with "nothing on stdin to answer"			\
 	sh -c "mount -t bcachefs -o missing_dev_timeout=5 UUID=$fs_uuid /mnt < /dev/zero"
 
     scratch_dev_plug 2
@@ -703,7 +703,7 @@ test_timeout_from_the_superblock()
     # No -o missing_dev_timeout here: if the superblock value isn't being read
     # this waits the 30s built-in instead, so time it.
     local start=$(date '+%s')
-    assert_fails_with "no terminal to ask on"				\
+    assert_fails_with "nothing on stdin to answer"			\
 	sh -c "mount -t bcachefs UUID=$fs_uuid /mnt < /dev/zero"
     local elapsed=$(($(date '+%s') - start))
 
