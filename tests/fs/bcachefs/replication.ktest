@@ -4179,6 +4179,86 @@ test_scrub_corrupt_ec_data_lost_read_errors()
     check_only_two_blocks_lost
 }
 
+# Extents marked as poisoned: "<not in a stripe> <in one>"
+nr_poisoned_extents()
+{
+    bcachefs list -b extents /mnt 2> /dev/null | awk '
+	/^u64s/      { if (p) n[s]++; p = s = 0 }
+	/poisoned/   { p = 1 }
+	/stripe_ptr/ { s = 1 }
+	END          { if (p) n[s]++; print n[0] + 0, n[1] + 0 }'
+}
+
+# Lost data is still lost once it's in a stripe. Reconcile copies it with the
+# poison flag set, and the stripe's checksums are of that copy, so they're good:
+# only the extents say it's lost, and every read of them fails.
+test_scrub_ec_poisoned()
+{
+    ktest_expect_device_errors=1
+    set_watchdog 600
+
+    local devs="$(join_by : "${ktest_scratch_dev[@]}")"
+    local out in i opts nr_lost rc=0 ret=0
+
+    # one copy of each extent, two of them corrupted
+    run_quiet "" bcachefs format -f --bucket_size=${BUCKET_SIZE_KB}k "${ktest_scratch_dev[@]}"
+    mount -t bcachefs "$devs" /mnt
+    dd if=/dev/urandom of=/mnt/testfile bs=1M count=32 oflag=direct status=none
+    cp /mnt/testfile /root/scrub-orig
+    umount /mnt
+    i=$(bcachefs list -b extents "${ktest_scratch_dev[@]}" |
+	bcachefs_ptr_sectors $BUCKET_SIZE_SECTORS 0 | head -2 |
+	bcachefs_corrupt_sectors ${ktest_scratch_dev[0]})
+    if ((i != 2)); then
+	echo "ERROR: corrupted $i extents, expected 2"
+	return 1
+    fi
+
+    # Erasure coded by reconcile, which finds them bad. Again if they aren't in
+    # stripes, with more data to make those of.
+    mount -t bcachefs "$devs" /mnt
+    opts=$(echo /sys/fs/bcachefs/*/options)
+    echo 2 > $opts/data_replicas
+    for i in $(seq 1 10); do
+	echo 1 > $opts/erasure_code
+	dd if=/dev/urandom of=/mnt/more$i bs=1M count=16 oflag=direct status=none
+	sync
+	timeout 60 bcachefs reconcile wait /mnt || true
+	sleep 2
+	read -r out in <<< "$(nr_poisoned_extents)"
+	echo "POISONED try $i: $out extents not in a stripe, $in in one"
+	((out > 0 || in == 0)) || break
+	echo 0 > $opts/erasure_code
+	timeout 60 bcachefs reconcile wait /mnt || true
+    done
+    if ((out > 0 || in == 0)); then
+	echo "ERROR: the lost extents weren't all put in stripes, nothing to test"
+	return 1
+    fi
+    bcachefs list -b extents /mnt 2> /dev/null | awk '
+	/^u64s/ { if (r ~ /poisoned/) print r; r = "" }
+	{ r = r $0 "\n" }
+	END { if (r ~ /poisoned/) print r }'
+
+    # so that none of the stripes are open
+    umount /mnt
+    mount -t bcachefs "$devs" /mnt
+    count_lost_chunks
+    bcachefs scrub /mnt || rc=$?
+    echo "POISONED scrub exit code: $rc"
+    if ((nr_lost == 0)); then
+	echo "ERROR: the lost data reads back"
+	ret=1
+    elif (((rc & SCRUB_LOST) == 0)); then
+	echo "ERROR: scrub reported no lost data, but $nr_lost chunks of the file can't be read"
+	ret=1
+    fi
+
+    umount /mnt
+    bcachefs fsck -ny "${ktest_scratch_dev[@]}"
+    return $ret
+}
+
 test_scrub_corrupt_ec_parity()
 {
     ktest_expect_device_errors=1
