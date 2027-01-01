@@ -358,6 +358,7 @@ require-kernel-config PERF_EVENTS
 require-kernel-config FTRACE
 require-kernel-config FTRACE_SYSCALLS
 require-kernel-config FUNCTION_TRACER
+require-kernel-config STACK_TRACER
 #require-kernel-config ENABLE_DEFAULT_TRACERS
 
 require-kernel-config PANIC_ON_OOPS
